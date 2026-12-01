@@ -387,7 +387,6 @@ const onMessage = Effect.fn("onMessage")(function* (channel: string, text: strin
   let thread = existing
   if (!thread) {
     const session = yield* opencode.session.create({
-      title: `Slack: ${short(text, 60)}`,
       location: { directory: AbsolutePath.make(config.directory) },
       model,
       agent: config.agent ? Agent.ID.make(config.agent) : undefined,

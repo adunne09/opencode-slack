@@ -12,6 +12,9 @@ export type Thread = {
   pendingForm?: PendingForm
   // The "Working…" message currently shown in the thread, if any.
   working?: string
+  // Your latest message in the session came from another client, so the
+  // thread is left alone until you reply in Slack again.
+  quiet?: boolean
 }
 
 // Maps Slack DM threads to OpenCode sessions, one thread per session, and saves
@@ -62,6 +65,12 @@ export class State {
 
   setPendingForm(thread: Thread, form: PendingForm | undefined) {
     thread.pendingForm = form
+    this.save()
+  }
+
+  setQuiet(thread: Thread, quiet: boolean) {
+    if (Boolean(thread.quiet) === quiet) return
+    thread.quiet = quiet || undefined
     this.save()
   }
 

@@ -35,7 +35,7 @@ const finish = Effect.fn("finish")(function* (sessionID: string, note?: string) 
   replies.delete(sessionID)
   yield* working.stop(sessionID)
   const thread = threads.bySession(sessionID)
-  if (!thread) return
+  if (!thread || thread.quiet) return
   const text = current?.text.join("\n\n").trim() || current?.fallback
   if (text) yield* postMarkdown(thread, text)
   if (note) yield* post(thread, note)
@@ -90,12 +90,15 @@ const handle = Effect.fn("handle")(function* (event: OpenCodeEvent) {
 
   switch (event.type) {
     case "session.inbox.enqueued": {
-      // Messages typed in another OpenCode client are mirrored into the thread.
+      // A message from another client makes the thread quiet until you reply
+      // in Slack again. Only your own messages count, not synthetic ones.
       const item = event.data.item
-      if (!isRoot || item.type !== "user" || item.payload.metadata?.source === "slack") return
-      if (!item.payload.text.trim()) return
-      yield* postMarkdown(thread, quote(item.payload.text))
-      yield* working.show(sessionID)
+      if (!isRoot || item.type !== "user") return
+      if (item.payload.metadata?.source === "slack") return threads.setQuiet(thread, false)
+      if (thread.quiet) return
+      threads.setQuiet(thread, true)
+      yield* working.hide(sessionID)
+      yield* post(thread, "_Continued outside Slack. Reply here to pick it back up._").pipe(Effect.ignore)
       return
     }
     case "session.execution.started": {
@@ -127,11 +130,13 @@ const handle = Effect.fn("handle")(function* (event: OpenCodeEvent) {
       return
     }
     case "permission.asked": {
+      if (thread.quiet) return
       yield* working.hide(thread.sessionID)
       yield* askPermission(thread, event.data)
       return
     }
     case "form.created": {
+      if (thread.quiet) return
       yield* working.hide(thread.sessionID)
       yield* askForm(thread, event.data.form)
       return
@@ -292,8 +297,9 @@ const listSessions = Effect.fn("listSessions")(function* (channel: string, searc
   yield* call((client) => client.chat.postMessage({ channel, text: "Recent OpenCode sessions", blocks: blocks as never }))
 })
 
-// Gives the session a fresh thread in the DM, catches it up with the latest
-// exchange, and from then on mirrors it both ways. A session only ever has one
+// Gives the session a fresh thread in the DM and catches it up with the latest
+// exchange. The thread starts quiet unless that message came from Slack, so a
+// run you started elsewhere stays there until you reply. A session only ever has one
 // thread, so attaching again moves it. When picked from the session list, the
 // list message is replaced with the session and becomes the thread's root.
 const attach = Effect.fn("attach")(function* (channel: string, id: string, replace?: string) {
@@ -334,6 +340,7 @@ const attach = Effect.fn("attach")(function* (channel: string, id: string, repla
     yield* postMarkdown(thread, quote(user.text, user.metadata?.source === "slack" ? "You" : undefined))
   }
   if (answer) yield* postMarkdown(thread, answer)
+  threads.setQuiet(thread, user?.type === "user" && user.metadata?.source !== "slack")
   if (running) yield* working.start(sessionID)
 })
 
@@ -344,7 +351,7 @@ const help = [
   "• Send a new message to start a new OpenCode session.",
   "• Send `sessions` (or `sessions <search>`) to pick an existing one, or send its ID (`ses_…`).",
   "• Each session gets one thread. Reply in it to keep going, or reply `stop` to interrupt.",
-  "• Messages you send from the OpenCode app also show up in the thread.",
+  "• If you carry on in the OpenCode app, the thread goes quiet until you reply in it again.",
   `• New sessions start in \`${home(config.directory)}\`.`,
 ].join("\n")
 
@@ -355,6 +362,7 @@ const model = config.model
 const onMessage = Effect.fn("onMessage")(function* (channel: string, text: string, threadTs: string) {
   const opencode = yield* OpenCodeApi
   const threads = yield* Threads
+  const working = yield* Working
   const existing = threads.byThread(channel, threadTs)
   const say = (message: string) => call((client) => client.chat.postMessage({ channel, text: message }))
 
@@ -397,9 +405,25 @@ const onMessage = Effect.fn("onMessage")(function* (channel: string, text: strin
   }
 
   const target = thread
+  threads.setQuiet(target, false)
+  yield* working.show(target.sessionID)
   yield* opencode.session.prompt({ sessionID: Session.ID.make(target.sessionID), text, metadata: { source: "slack" } }).pipe(
     Effect.catch((error) => post(target, `:warning: Couldn't send that to OpenCode: ${escape(describe(error))}`)),
   )
+})
+
+// While the bot was down you may have switched clients, so work out each
+// thread's mode again from the session's latest message.
+const syncQuiet = Effect.gen(function* () {
+  const opencode = yield* OpenCodeApi
+  const threads = yield* Threads
+  for (const thread of threads.all()) {
+    const latest = yield* opencode.message
+      .list({ sessionID: Session.ID.make(thread.sessionID), limit: 1, order: "desc", type: "user" })
+      .pipe(Effect.orElseSucceed(() => undefined))
+    const user = latest?.data[0]
+    if (user?.type === "user") threads.setQuiet(thread, user.metadata?.source !== "slack")
+  }
 })
 
 // ---------- Main ----------
@@ -451,6 +475,7 @@ const main = Effect.gen(function* () {
   })
 
   yield* Effect.forkScoped(listen)
+  yield* syncQuiet
   yield* working.restore
   yield* Effect.acquireRelease(
     Effect.tryPromise(() => app.start()),

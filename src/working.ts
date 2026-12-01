@@ -20,7 +20,8 @@ export class Working extends Context.Service<
     readonly stop: (sessionID: string) => Effect.Effect<void>
     // Remove the message for now, for example while waiting on a question.
     readonly hide: (sessionID: string) => Effect.Effect<void>
-    // Show it again (at the bottom of the thread) if the session is still running.
+    // Show it again (at the bottom of the thread) if the session is still
+    // running and the thread isn't quiet.
     readonly show: (sessionID: string) => Effect.Effect<void>
     // On startup: clear messages left by a previous run of the bot, then show
     // them again for sessions that are still running.
@@ -59,6 +60,7 @@ export class Working extends Context.Service<
         const run = runs.get(sessionID)
         if (!thread || thread.sessionID !== sessionID || !run) return
         yield* hide(sessionID)
+        if (thread.quiet) return
         const ts = yield* post(thread, label(run.since)).pipe(Effect.orElseSucceed(() => undefined))
         if (!ts) return
         threads.setWorking(thread, ts)

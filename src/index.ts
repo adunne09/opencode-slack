@@ -305,26 +305,26 @@ const listSessions = Effect.fn("listSessions")(function* (channel: string, searc
 
 // Gives the session a fresh thread in the DM, catches it up with the latest
 // exchange, and from then on mirrors it both ways. A session only ever has one
-// thread, so attaching again moves it.
-const attach = Effect.fn("attach")(function* (channel: string, id: string) {
+// thread, so attaching again moves it. When picked from the session list, the
+// list message is replaced with the session and becomes the thread's root.
+const attach = Effect.fn("attach")(function* (channel: string, id: string, replace?: string) {
   const opencode = yield* OpenCodeApi
   const threads = yield* Threads
   const working = yield* Working
   const sessionID = Session.ID.make(id)
   const session = yield* opencode.session.get({ sessionID })
   const previous = threads.bySession(sessionID)
-  const root = yield* call((client) =>
-    client.chat.postMessage({
-      channel,
-      text: `*${escape(short(session.title || "Untitled", 120))}*\n\`${escape(home(session.location.directory))}\``,
-    }),
-  )
-  if (!root.ts) return
-  if (previous) {
+  const text = `*${escape(short(session.title || "Untitled", 120))}*\n\`${escape(home(session.location.directory))}\``
+  const blocks = [{ type: "section", text: { type: "mrkdwn", text } }]
+  const rootTs = replace
+    ? (yield* call((client) => client.chat.update({ channel, ts: replace, text, blocks }))).ts
+    : (yield* call((client) => client.chat.postMessage({ channel, text, blocks }))).ts
+  if (!rootTs) return
+  if (previous && previous.thread !== rootTs) {
     yield* working.hide(sessionID)
     yield* post(previous, "_This session moved to a newer thread._").pipe(Effect.ignore)
   }
-  const thread = threads.add({ sessionID, channel, thread: root.ts })
+  const thread = threads.add({ sessionID, channel, thread: rootTs })
 
   // Newest first. A running session's latest answer is still in progress, so
   // it arrives when the run ends instead.
@@ -441,7 +441,7 @@ const main = Effect.gen(function* () {
     const sessionID = args.action.value
     if (args.body.user.id !== config.allowedUser || !channel || !sessionID) return
     await handler("Attach", () =>
-      attach(channel, sessionID).pipe(
+      attach(channel, sessionID, args.body.message?.ts).pipe(
         Effect.catch((error) =>
           respond(args, { replace_original: false, text: `:warning: Couldn't open that session: ${describe(error)}` }),
         ),

@@ -1,99 +1,15 @@
-import { App, type BlockAction, type ButtonAction } from "@slack/bolt"
-import { OpenCode, type OpenCodeClient, type OpenCodeEvent } from "@opencode/client"
-import { Service } from "@opencode/client/service"
+import { NodeRuntime } from "@effect/platform-node"
+import { AbsolutePath, Agent, Form, Model, Session, type OpenCodeEvent } from "@opencode/client/effect"
+import type { AllMiddlewareArgs, BlockAction, ButtonAction, SlackActionMiddlewareArgs } from "@slack/bolt"
+import { DateTime, Effect, Layer, Stream } from "effect"
 import { homedir } from "node:os"
-import { fileURLToPath } from "node:url"
-import { State, type Thread } from "./state.ts"
+import { config } from "./config.ts"
+import { OpenCodeApi } from "./opencode.ts"
+import { Slack, call, describe, escape, post, postMarkdown, short } from "./slack.ts"
+import { Threads, type Thread } from "./state.ts"
+import { Working } from "./working.ts"
 
-function required(name: string) {
-  const value = process.env[name]
-  if (!value) throw new Error(`Missing ${name}. See .env.example.`)
-  return value
-}
-
-const config = {
-  botToken: required("SLACK_BOT_TOKEN"),
-  appToken: required("SLACK_APP_TOKEN"),
-  allowedUser: required("SLACK_ALLOWED_USER_ID"),
-  directory: (process.env.OPENCODE_DIRECTORY || "~").replace(/^~(?=$|\/)/, homedir()),
-  model: process.env.OPENCODE_MODEL,
-  variant: process.env.OPENCODE_MODEL_VARIANT,
-  agent: process.env.OPENCODE_AGENT,
-  // Permission actions that always need a button press, even when the global
-  // config allows them. Use this for tools that post to Slack as you.
-  askFirst: (process.env.OPENCODE_ASK_FIRST ?? "")
-    .split(",")
-    .map((action) => action.trim())
-    .filter(Boolean),
-}
-
-async function connect(): Promise<OpenCodeClient> {
-  const url = process.env.OPENCODE_SERVER_URL
-  if (url) {
-    const username = process.env.OPENCODE_SERVER_USERNAME || "opencode"
-    const password = process.env.OPENCODE_SERVER_PASSWORD
-    const headers: Record<string, string> = password
-      ? { authorization: `Basic ${Buffer.from(`${username}:${password}`).toString("base64")}` }
-      : {}
-    return OpenCode.make({ baseUrl: url, headers })
-  }
-  const endpoint = await Service.ensure()
-  return OpenCode.make({ baseUrl: endpoint.url, headers: Service.headers(endpoint) })
-}
-
-const opencode = await connect()
-const info = await opencode.server.info()
-console.log(`Connected to OpenCode ${info.version} (pid ${info.pid})`)
-
-const state = await State.load(fileURLToPath(new URL("../state.json", import.meta.url)))
-
-const app = new App({
-  token: config.botToken,
-  appToken: config.appToken,
-  socketMode: true,
-})
-
-// ---------- Slack output helpers ----------
-
-const BLOCK_LIMIT = 11_000
-
-function chunks(text: string) {
-  const out: string[] = []
-  let rest = text
-  while (rest.length > BLOCK_LIMIT) {
-    const cut = rest.lastIndexOf("\n", BLOCK_LIMIT)
-    const at = cut > BLOCK_LIMIT / 2 ? cut : BLOCK_LIMIT
-    out.push(rest.slice(0, at))
-    rest = rest.slice(at)
-  }
-  if (rest.trim()) out.push(rest)
-  return out
-}
-
-async function post(thread: Thread, text: string, blocks?: unknown[]) {
-  const result = await app.client.chat.postMessage({
-    channel: thread.channel,
-    thread_ts: thread.thread,
-    text: text.slice(0, 3000),
-    blocks: blocks as never,
-  })
-  return result.ts
-}
-
-async function postMarkdown(thread: Thread, markdown: string) {
-  for (const part of chunks(markdown)) {
-    await post(thread, part, [{ type: "markdown", text: part }])
-  }
-}
-
-function escape(text: string) {
-  return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
-}
-
-function short(text: string, max = 120) {
-  const line = text.replace(/\s+/g, " ").trim()
-  return line.length > max ? `${line.slice(0, max - 1)}…` : line
-}
+type Services = OpenCodeApi | Slack | Threads | Working
 
 // ---------- Replies ----------
 
@@ -112,33 +28,63 @@ function reply(sessionID: string) {
   return current
 }
 
-async function finish(sessionID: string, note?: string) {
+const finish = Effect.fn("finish")(function* (sessionID: string, note?: string) {
+  const threads = yield* Threads
+  const working = yield* Working
   const current = replies.get(sessionID)
-  const thread = state.bySession(sessionID)
   replies.delete(sessionID)
+  yield* working.stop(sessionID)
+  const thread = threads.bySession(sessionID)
   if (!thread) return
   const text = current?.text.join("\n\n").trim() || current?.fallback
-  if (text) await postMarkdown(thread, text)
-  if (note) await post(thread, note)
+  if (text) yield* postMarkdown(thread, text)
+  if (note) yield* post(thread, note)
+})
+
+function quote(text: string, label = "You, in OpenCode") {
+  return `**${label}:**\n${text
+    .trim()
+    .split("\n")
+    .map((line) => `> ${line}`)
+    .join("\n")}`
 }
 
 // ---------- OpenCode events ----------
+
+const eventTypes = [
+  "session.created",
+  "session.inbox.enqueued",
+  "session.tool.input.started",
+  "session.text.ended",
+  "session.execution.started",
+  "session.execution.succeeded",
+  "session.execution.failed",
+  "session.execution.interrupted",
+  "permission.asked",
+  "permission.replied",
+  "form.created",
+  "form.replied",
+  "form.cancelled",
+] as const
 
 function sessionOf(event: OpenCodeEvent): string | undefined {
   const data = (event as { data?: { sessionID?: string; form?: { sessionID?: string } } }).data
   return data?.sessionID ?? data?.form?.sessionID
 }
 
-async function handle(event: OpenCodeEvent) {
+const handle = Effect.fn("handle")(function* (event: OpenCodeEvent) {
+  const threads = yield* Threads
+  const working = yield* Working
+
   if (event.type === "session.created") {
-    const parent = event.data.parentID && state.bySession(event.data.parentID)
-    if (parent) state.link(event.data.sessionID, parent)
+    const parent = event.data.parentID && threads.bySession(event.data.parentID)
+    if (parent) threads.link(event.data.sessionID, parent)
     return
   }
 
   const sessionID = sessionOf(event)
   if (!sessionID) return
-  const thread = state.bySession(sessionID)
+  const thread = threads.bySession(sessionID)
   if (!thread) return
   const isRoot = thread.sessionID === sessionID
 
@@ -147,7 +93,13 @@ async function handle(event: OpenCodeEvent) {
       // Messages typed in another OpenCode client are mirrored into the thread.
       const item = event.data.item
       if (!isRoot || item.type !== "user" || item.payload.metadata?.source === "slack") return
-      if (item.payload.text.trim()) await postMarkdown(thread, quote(item.payload.text))
+      if (!item.payload.text.trim()) return
+      yield* postMarkdown(thread, quote(item.payload.text))
+      yield* working.show(sessionID)
+      return
+    }
+    case "session.execution.started": {
+      if (isRoot) yield* working.start(sessionID)
       return
     }
     case "session.tool.input.started": {
@@ -163,58 +115,63 @@ async function handle(event: OpenCodeEvent) {
       return
     }
     case "session.execution.succeeded": {
-      if (isRoot) await finish(sessionID)
+      if (isRoot) yield* finish(sessionID)
       return
     }
     case "session.execution.failed": {
-      if (isRoot) await finish(sessionID, `:warning: ${escape(event.data.error.message)}`)
+      if (isRoot) yield* finish(sessionID, `:warning: ${escape(event.data.error.message)}`)
       return
     }
     case "session.execution.interrupted": {
-      if (isRoot) await finish(sessionID, event.data.reason === "user" ? "_Stopped._" : `_Stopped (${event.data.reason})._`)
+      if (isRoot) yield* finish(sessionID, event.data.reason === "user" ? "_Stopped._" : `_Stopped (${event.data.reason})._`)
       return
     }
     case "permission.asked": {
-      await askPermission(thread, event.data)
+      yield* working.hide(thread.sessionID)
+      yield* askPermission(thread, event.data)
       return
     }
     case "form.created": {
-      await askForm(thread, event.data.form)
+      yield* working.hide(thread.sessionID)
+      yield* askForm(thread, event.data.form)
+      return
+    }
+    case "form.replied":
+    case "form.cancelled": {
+      if (thread.pendingForm?.formID === event.data.id) threads.setPendingForm(thread, undefined)
+      yield* working.show(thread.sessionID)
+      return
+    }
+    case "permission.replied": {
+      yield* working.show(thread.sessionID)
       return
     }
   }
-}
+})
 
-function quote(text: string, label = "You, in OpenCode") {
-  return `**${label}:**\n${text
-    .trim()
-    .split("\n")
-    .map((line) => `> ${line}`)
-    .join("\n")}`
-}
-
-async function listen() {
-  for (;;) {
-    try {
-      for await (const event of opencode.event.subscribe()) {
-        await handle(event).catch((error) => console.error("Event handler failed:", error))
-      }
-    } catch (error) {
-      console.error("OpenCode event stream ended:", error)
-    }
-    await new Promise((resolve) => setTimeout(resolve, 2000))
-  }
-}
+// The event stream ends when the OpenCode service restarts, so keep
+// reconnecting.
+const listen = Effect.gen(function* () {
+  const opencode = yield* OpenCodeApi
+  yield* opencode.event.subscribe({ types: eventTypes }).pipe(
+    Stream.runForEach((event) =>
+      handle(event).pipe(Effect.catchCause((cause) => Effect.logError("Event handler failed", cause))),
+    ),
+    Effect.catchCause((cause) => Effect.logError("OpenCode event stream failed", cause)),
+    Effect.andThen(Effect.sleep("2 seconds")),
+    Effect.forever,
+  )
+})
 
 // ---------- Permissions ----------
 
 type Permission = Extract<OpenCodeEvent, { type: "permission.asked" }>["data"]
 
-async function askPermission(thread: Thread, permission: Permission) {
+const askPermission = Effect.fn("askPermission")(function* (thread: Thread, permission: Permission) {
   const resources = permission.resources.map((resource) => `\`${escape(short(resource, 300))}\``).join("\n")
   const text = `*OpenCode wants to use \`${permission.action}\`*\n${resources}${permission.message ? `\n${escape(permission.message)}` : ""}`
   const value = JSON.stringify({ sessionID: permission.sessionID, requestID: permission.id })
-  await post(thread, `OpenCode wants to use ${permission.action}`, [
+  yield* post(thread, `OpenCode wants to use ${permission.action}`, [
     { type: "section", text: { type: "mrkdwn", text } },
     {
       type: "actions",
@@ -225,30 +182,34 @@ async function askPermission(thread: Thread, permission: Permission) {
       ],
     },
   ])
-}
+})
+
+type ButtonArgs = SlackActionMiddlewareArgs<BlockAction<ButtonAction>> & AllMiddlewareArgs
+
+const respond = (args: ButtonArgs, message: Parameters<ButtonArgs["respond"]>[0]) =>
+  Effect.tryPromise(() => args.respond(message)).pipe(Effect.ignore)
 
 const decisions = { perm_once: "once", perm_always: "always", perm_reject: "reject" } as const
 
-app.action<BlockAction<ButtonAction>>(/^perm_/, async ({ ack, body, action, respond }) => {
-  await ack()
-  if (body.user.id !== config.allowedUser) return
+const answerPermission = Effect.fn("answerPermission")(function* (args: ButtonArgs) {
+  const opencode = yield* OpenCodeApi
+  const { action, body } = args
   const decision = decisions[action.action_id as keyof typeof decisions]
   const { sessionID, requestID } = JSON.parse(action.value ?? "{}")
   const label = { once: "Allowed once", always: "Always allowed", reject: "Rejected" }[decision]
   const original = (body.message?.blocks?.[0] as { text?: { text?: string } } | undefined)?.text?.text ?? ""
-  try {
-    await opencode.permission.reply({ sessionID, requestID, decision })
-    await respond({ replace_original: true, text: `${original}\n*${label}*` })
-  } catch (error) {
-    await respond({ replace_original: false, text: `:warning: Couldn't reply: ${String(error)}` })
-  }
+  yield* opencode.permission.reply({ sessionID, requestID, decision }).pipe(
+    Effect.andThen(respond(args, { replace_original: true, text: `${original}\n*${label}*` })),
+    Effect.catch((error) => respond(args, { replace_original: false, text: `:warning: Couldn't reply: ${describe(error)}` })),
+  )
 })
 
 // ---------- Questions (forms) ----------
 
 type Form = Extract<OpenCodeEvent, { type: "form.created" }>["data"]["form"]
 
-async function askForm(thread: Thread, form: Form) {
+const askForm = Effect.fn("askForm")(function* (thread: Thread, form: Form) {
+  const threads = yield* Threads
   const fields = form.fields.filter((field) => !("hidden" in field && field.hidden))
   const lines = [`*${escape(form.title)}*`]
   for (const field of fields) {
@@ -283,26 +244,21 @@ async function askForm(thread: Thread, form: Form) {
   }
   const textField = fields.find((field) => field.type === "string")
   if (textField) {
-    state.setPendingForm(thread, { sessionID: form.sessionID, formID: form.id, key: textField.key })
+    threads.setPendingForm(thread, { sessionID: form.sessionID, formID: form.id, key: textField.key })
     blocks.push({ type: "context", elements: [{ type: "mrkdwn", text: "Or reply in this thread to answer." }] })
   } else if (!choices?.length) {
     blocks.push({ type: "context", elements: [{ type: "mrkdwn", text: "Answer this one in the OpenCode app." }] })
   }
-  await post(thread, form.title, blocks)
-}
+  yield* post(thread, form.title, blocks)
+})
 
-app.action<BlockAction<ButtonAction>>(/^form_/, async ({ ack, body, action, respond }) => {
-  await ack()
-  if (body.user.id !== config.allowedUser) return
-  const { sessionID, formID, key, answer } = JSON.parse(action.value ?? "{}")
-  try {
-    await opencode.session.form.reply({ sessionID, formID, answer: { [key]: answer } })
-    const thread = state.bySession(sessionID)
-    if (thread) state.setPendingForm(thread, undefined)
-    await respond({ replace_original: true, text: `Answered: *${escape(action.text.text)}*` })
-  } catch (error) {
-    await respond({ replace_original: false, text: `:warning: Couldn't answer: ${String(error)}` })
-  }
+const answerForm = Effect.fn("answerForm")(function* (args: ButtonArgs) {
+  const opencode = yield* OpenCodeApi
+  const { sessionID, formID, key, answer } = JSON.parse(args.action.value ?? "{}")
+  yield* opencode.session.form.reply({ sessionID, formID: Form.ID.make(formID), answer: { [key]: answer } }).pipe(
+    Effect.andThen(respond(args, { replace_original: true, text: `Answered: *${escape(args.action.text.text)}*` })),
+    Effect.catch((error) => respond(args, { replace_original: false, text: `:warning: Couldn't answer: ${describe(error)}` })),
+  )
 })
 
 // ---------- Existing sessions ----------
@@ -321,17 +277,21 @@ function home(path: string) {
   return path === dir || path.startsWith(`${dir}/`) ? `~${path.slice(dir.length)}` : path
 }
 
-async function listSessions(channel: string, search?: string) {
-  const result = await opencode.session.list({ limit: 10, order: "desc", parentID: null, archived: false, search })
+const listSessions = Effect.fn("listSessions")(function* (channel: string, search?: string) {
+  const opencode = yield* OpenCodeApi
+  const threads = yield* Threads
+  const result = yield* opencode.session.list({ limit: 10, order: "desc", parentID: null, archived: false, search })
   if (!result.data.length) {
-    await app.client.chat.postMessage({ channel, text: search ? `No sessions match "${search}".` : "No sessions yet." })
+    yield* call((client) =>
+      client.chat.postMessage({ channel, text: search ? `No sessions match "${search}".` : "No sessions yet." }),
+    )
     return
   }
   const blocks = result.data.map((session) => ({
     type: "section",
     text: {
       type: "mrkdwn",
-      text: `*${escape(short(session.title || "Untitled", 80))}*\n\`${escape(home(session.location.directory))}\` · ${ago(session.time.updated)}${state.bySession(session.id) ? " · in Slack" : ""}`,
+      text: `*${escape(short(session.title || "Untitled", 80))}*\n\`${escape(home(session.location.directory))}\` · ${ago(DateTime.toEpochMillis(session.time.updated))}${threads.bySession(session.id) ? " · in Slack" : ""}`,
     },
     accessory: {
       type: "button",
@@ -340,43 +300,52 @@ async function listSessions(channel: string, search?: string) {
       value: session.id,
     },
   }))
-  await app.client.chat.postMessage({ channel, text: "Recent OpenCode sessions", blocks: blocks as never })
-}
+  yield* call((client) => client.chat.postMessage({ channel, text: "Recent OpenCode sessions", blocks: blocks as never }))
+})
 
 // Gives the session a fresh thread in the DM, catches it up with the latest
 // exchange, and from then on mirrors it both ways. A session only ever has one
 // thread, so attaching again moves it.
-async function attach(channel: string, sessionID: string) {
-  const session = await opencode.session.get({ sessionID })
-  const previous = state.bySession(sessionID)
-  const root = await app.client.chat.postMessage({
-    channel,
-    text: `*${escape(short(session.title || "Untitled", 120))}*\n\`${escape(home(session.location.directory))}\``,
-  })
-  if (!root.ts) return
-  const thread = state.add({ sessionID, channel, thread: root.ts })
-  if (previous && previous.thread !== root.ts) {
-    await app.client.chat
-      .postMessage({ channel: previous.channel, thread_ts: previous.thread, text: "_This session moved to a newer thread._" })
-      .catch(() => {})
-  }
-
-  const recent = await opencode.message.list({ sessionID, limit: 30, order: "desc" })
-  const user = recent.data.find((message) => message.type === "user")
-  const answer = recent.data
-    .filter((message) => message.type === "assistant")
-    .map((message) => message.content.flatMap((part) => (part.type === "text" && part.text.trim() ? [part.text] : [])).join("\n\n"))
-    .find(Boolean)
-  if (user?.text.trim()) await postMarkdown(thread, quote(user.text, user.metadata?.source === "slack" ? "You" : undefined))
-  if (answer) await postMarkdown(thread, answer)
-}
-
-app.action<BlockAction<ButtonAction>>("attach", async ({ ack, body, action, respond }) => {
-  await ack()
-  if (body.user.id !== config.allowedUser || !body.channel?.id || !action.value) return
-  await attach(body.channel.id, action.value).catch((error) =>
-    respond({ replace_original: false, text: `:warning: Couldn't open that session: ${String(error)}` }),
+const attach = Effect.fn("attach")(function* (channel: string, id: string) {
+  const opencode = yield* OpenCodeApi
+  const threads = yield* Threads
+  const working = yield* Working
+  const sessionID = Session.ID.make(id)
+  const session = yield* opencode.session.get({ sessionID })
+  const previous = threads.bySession(sessionID)
+  const root = yield* call((client) =>
+    client.chat.postMessage({
+      channel,
+      text: `*${escape(short(session.title || "Untitled", 120))}*\n\`${escape(home(session.location.directory))}\``,
+    }),
   )
+  if (!root.ts) return
+  if (previous) {
+    yield* working.hide(sessionID)
+    yield* post(previous, "_This session moved to a newer thread._").pipe(Effect.ignore)
+  }
+  const thread = threads.add({ sessionID, channel, thread: root.ts })
+
+  // Newest first. A running session's latest answer is still in progress, so
+  // it arrives when the run ends instead.
+  const running = sessionID in (yield* opencode.session.active())
+  const recent = yield* opencode.message.list({ sessionID, limit: 30, order: "desc" })
+  const latest = recent.data.findIndex((message) => message.type === "user")
+  const user = recent.data[latest]
+  const answer = running
+    ? undefined
+    : recent.data
+        .slice(0, latest === -1 ? undefined : latest)
+        .flatMap((message) => (message.type === "assistant" ? [message] : []))
+        .map((message) =>
+          message.content.flatMap((part) => (part.type === "text" && part.text.trim() ? [part.text] : [])).join("\n\n"),
+        )
+        .find(Boolean)
+  if (user?.type === "user" && user.text.trim()) {
+    yield* postMarkdown(thread, quote(user.text, user.metadata?.source === "slack" ? "You" : undefined))
+  }
+  if (answer) yield* postMarkdown(thread, answer)
+  if (running) yield* working.start(sessionID)
 })
 
 // ---------- Incoming DMs ----------
@@ -390,77 +359,119 @@ const help = [
   `• New sessions start in \`${home(config.directory)}\`.`,
 ].join("\n")
 
-function modelRef() {
-  if (!config.model) return undefined
-  const [providerID, ...rest] = config.model.split("/")
-  if (!providerID || !rest.length) throw new Error("OPENCODE_MODEL must look like provider/model")
-  return { providerID, id: rest.join("/"), ...(config.variant ? { variant: config.variant } : {}) }
-}
+const model = config.model
+  ? { ...Model.Ref.parse(config.model), ...(config.variant ? { variant: Model.VariantID.make(config.variant) } : {}) }
+  : undefined
 
-app.message(async ({ message, say }) => {
-  if (message.channel_type !== "im") return
-  if (message.subtype || !("user" in message) || message.user !== config.allowedUser) return
-  const text = ("text" in message && message.text?.trim()) || ""
-  if (!text) return
-
-  const threadTs = ("thread_ts" in message && message.thread_ts) || message.ts
-  const existing = state.byThread(message.channel, threadTs)
+const onMessage = Effect.fn("onMessage")(function* (channel: string, text: string, threadTs: string) {
+  const opencode = yield* OpenCodeApi
+  const threads = yield* Threads
+  const existing = threads.byThread(channel, threadTs)
+  const say = (message: string) => call((client) => client.chat.postMessage({ channel, text: message }))
 
   if (!existing) {
-    if (/^(help|\?)$/i.test(text)) {
-      await say({ text: help })
-      return
-    }
+    if (/^(help|\?)$/i.test(text)) return yield* say(help)
     const list = text.match(/^sessions(?:\s+(.+))?$/i)
-    if (list) {
-      await listSessions(message.channel, list[1]?.trim())
-      return
-    }
-    const id = text.match(/^(?:attach\s+)?(ses_[A-Za-z0-9]+)$/)
-    if (id?.[1]) {
-      await attach(message.channel, id[1]).catch((error) =>
-        say({ text: `:warning: Couldn't open \`${id[1]}\`: ${escape(String(error))}` }),
+    if (list) return yield* listSessions(channel, list[1]?.trim())
+    const id = text.match(/^(?:attach\s+)?(ses_[A-Za-z0-9]+)$/)?.[1]
+    if (id) {
+      return yield* attach(channel, id).pipe(
+        Effect.catch((error) => say(`:warning: Couldn't open \`${id}\`: ${escape(describe(error))}`)),
       )
-      return
     }
   }
 
   if (existing && /^(stop|cancel|interrupt)$/i.test(text)) {
-    await opencode.session.interrupt({ sessionID: existing.sessionID })
-    return
+    return yield* opencode.session.interrupt({ sessionID: Session.ID.make(existing.sessionID) })
   }
 
   if (existing?.pendingForm) {
     const form = existing.pendingForm
-    state.setPendingForm(existing, undefined)
-    await opencode.session.form.reply({ sessionID: form.sessionID, formID: form.formID, answer: { [form.key]: text } })
-    return
+    threads.setPendingForm(existing, undefined)
+    return yield* opencode.session.form.reply({
+      sessionID: form.sessionID,
+      formID: Form.ID.make(form.formID),
+      answer: { [form.key]: text },
+    })
   }
 
   let thread = existing
   if (!thread) {
-    const session = await opencode.session.create({
+    const session = yield* opencode.session.create({
       title: `Slack: ${short(text, 60)}`,
-      location: { directory: config.directory },
-      model: modelRef(),
-      agent: config.agent,
-      metadata: { source: "slack", channel: message.channel, thread: threadTs },
+      location: { directory: AbsolutePath.make(config.directory) },
+      model,
+      agent: config.agent ? Agent.ID.make(config.agent) : undefined,
+      metadata: { source: "slack", channel, thread: threadTs },
       permissions: config.askFirst.map((action) => ({ action, resource: "*", effect: "ask" as const })),
     })
-    thread = state.add({ sessionID: session.id, channel: message.channel, thread: threadTs })
+    thread = threads.add({ sessionID: session.id, channel, thread: threadTs })
   }
 
-  try {
-    await opencode.session.prompt({ sessionID: thread.sessionID, text, metadata: { source: "slack" } })
-  } catch (error) {
-    await post(thread, `:warning: Couldn't send that to OpenCode: ${escape(String(error))}`)
-  }
+  const target = thread
+  yield* opencode.session.prompt({ sessionID: Session.ID.make(target.sessionID), text, metadata: { source: "slack" } }).pipe(
+    Effect.catch((error) => post(target, `:warning: Couldn't send that to OpenCode: ${escape(describe(error))}`)),
+  )
 })
 
-app.error(async (error) => {
-  console.error("Slack error:", error)
+// ---------- Main ----------
+
+const main = Effect.gen(function* () {
+  const { app } = yield* Slack
+  const working = yield* Working
+  const run = Effect.runPromiseWith(yield* Effect.context<Services>())
+  const handler =
+    <A extends unknown[]>(name: string, f: (...args: A) => Effect.Effect<unknown, unknown, Services>) =>
+    (...args: A) =>
+      run(f(...args).pipe(Effect.catchCause((cause) => Effect.logError(`${name} failed`, cause))))
+
+  app.action<BlockAction<ButtonAction>>(/^perm_/, async (args) => {
+    await args.ack()
+    if (args.body.user.id === config.allowedUser) await handler("Permission reply", answerPermission)(args)
+  })
+
+  app.action<BlockAction<ButtonAction>>(/^form_/, async (args) => {
+    await args.ack()
+    if (args.body.user.id === config.allowedUser) await handler("Form reply", answerForm)(args)
+  })
+
+  app.action<BlockAction<ButtonAction>>("attach", async (args) => {
+    await args.ack()
+    const channel = args.body.channel?.id
+    const sessionID = args.action.value
+    if (args.body.user.id !== config.allowedUser || !channel || !sessionID) return
+    await handler("Attach", () =>
+      attach(channel, sessionID).pipe(
+        Effect.catch((error) =>
+          respond(args, { replace_original: false, text: `:warning: Couldn't open that session: ${describe(error)}` }),
+        ),
+      ),
+    )()
+  })
+
+  app.message(async ({ message }) => {
+    if (message.channel_type !== "im") return
+    if (message.subtype || !("user" in message) || message.user !== config.allowedUser) return
+    const text = ("text" in message && message.text?.trim()) || ""
+    if (!text) return
+    const threadTs = ("thread_ts" in message && message.thread_ts) || message.ts
+    await handler("Message", onMessage)(message.channel, text, threadTs)
+  })
+
+  app.error(async (error) => {
+    console.error("Slack error:", error)
+  })
+
+  yield* Effect.forkScoped(listen)
+  yield* working.restore
+  yield* Effect.acquireRelease(
+    Effect.tryPromise(() => app.start()),
+    () => Effect.promise(() => app.stop()).pipe(Effect.ignore),
+  )
+  yield* Effect.log(`Slack bot is running. Listening for DMs from ${config.allowedUser}.`)
+  return yield* Effect.never
 })
 
-void listen()
-await app.start()
-console.log(`Slack bot is running. Listening for DMs from ${config.allowedUser}.`)
+const services = Working.layer.pipe(Layer.provideMerge(Layer.mergeAll(OpenCodeApi.layer, Threads.layer, Slack.layer)))
+
+main.pipe(Effect.scoped, Effect.provide(services), NodeRuntime.runMain)

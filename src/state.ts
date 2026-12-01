@@ -1,5 +1,7 @@
+import { Context, Effect, Layer } from "effect"
 import { existsSync } from "node:fs"
 import { readFile, writeFile } from "node:fs/promises"
+import { fileURLToPath } from "node:url"
 
 export type PendingForm = { sessionID: string; formID: string; key: string }
 
@@ -8,6 +10,8 @@ export type Thread = {
   channel: string
   thread: string
   pendingForm?: PendingForm
+  // The "Working…" message currently shown in the thread, if any.
+  working?: string
 }
 
 // Maps Slack DM threads to OpenCode sessions, one thread per session, and saves
@@ -30,6 +34,10 @@ export class State {
       for (const thread of threads) state.index(thread)
     }
     return state
+  }
+
+  all() {
+    return [...this.threads.values()]
   }
 
   byThread(channel: string, thread: string) {
@@ -57,6 +65,11 @@ export class State {
     this.save()
   }
 
+  setWorking(thread: Thread, ts: string | undefined) {
+    thread.working = ts
+    this.save()
+  }
+
   private index(thread: Thread) {
     this.threads.set(`${thread.channel}:${thread.thread}`, thread)
     this.sessions.set(thread.sessionID, thread)
@@ -65,4 +78,11 @@ export class State {
   private save() {
     void writeFile(this.file, JSON.stringify([...this.threads.values()], null, 2), { mode: 0o600 })
   }
+}
+
+export class Threads extends Context.Service<Threads, State>()("Threads") {
+  static readonly layer = Layer.effect(
+    Threads,
+    Effect.promise(() => State.load(process.env.STATE_FILE || fileURLToPath(new URL("../state.json", import.meta.url)))),
+  )
 }

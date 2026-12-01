@@ -7,8 +7,10 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "@effect/platform-node": "4.1.0",
     "@opencode/client": "2.4.3",
-    "@slack/bolt": "5.1.0"
+    "@slack/bolt": "5.1.0",
+    "effect": "4.1.0"
   },
   "devDependencies": {
     "typescript": "^5.9.3",

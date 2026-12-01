@@ -3,7 +3,7 @@
 Control OpenCode on your machine from Slack. DM the bot to start a session or open an existing one. Each session gets its own thread, which shows your messages and the agent's answers, with buttons for approvals.
 
 - Bot scopes: `chat:write`, `im:history`. Bot event: `message.im`. Socket Mode, no user token, no public endpoint.
-- Based on the removed `packages/slack` from [anomalyco/opencode](https://github.com/anomalyco/opencode/tree/97ccafce3bc294cc6b8f43e628acfc4e9c62f273/packages/slack), ported to the V2 client (`@opencode/client`). It connects to the existing OpenCode background service instead of starting its own server, so Slack sessions also show up in the OpenCode app.
+- Based on the removed `packages/slack` from [anomalyco/opencode](https://github.com/anomalyco/opencode/tree/97ccafce3bc294cc6b8f43e628acfc4e9c62f273/packages/slack), ported to the V2 Effect client (`@opencode/client/effect`). It connects to the existing OpenCode background service instead of starting its own server, so Slack sessions also show up in the OpenCode app.
 
 ## Setup
 
@@ -40,6 +40,7 @@ The LaunchAgent is machine-specific config, so it's not in this repo. Point it a
 - Send `sessions` (or `sessions <search>`) to list recent sessions with an "Open here" button each, or send a session ID (`ses_…`, optionally after `attach`). This works for sessions started anywhere, such as the OpenCode app or terminal.
 - Each session has one thread. Replies in that thread go to the session, and `stop` interrupts it. Opening a session again moves it to a new thread.
 - Opening a session posts its latest message and answer as a catch-up.
+- While a session is working, a "Working…" message at the bottom of the thread counts up the minutes. It's removed when the answer arrives, and while the agent waits on a button.
 - The thread only shows messages: your messages, including ones you type in another OpenCode client, and the agent's final answer for each turn. Tool calls and in-between narration aren't posted.
 - Permission requests and questions from the agent show up as buttons in the thread. Errors and interruptions get a short note.
 - `help` in a new DM shows these notes.
@@ -49,6 +50,13 @@ The LaunchAgent is machine-specific config, so it's not in this repo. Point it a
 Sessions use your normal OpenCode permissions otherwise. OpenCode's default policy allows shell commands and edits without asking.
 
 `state.json` maps Slack threads to sessions so threads keep working after a restart. It's gitignored.
+
+## Code
+
+- `src/index.ts`: OpenCode events, Slack handlers, and startup.
+- `src/working.ts`: the "Working…" message.
+- `src/opencode.ts`, `src/slack.ts`, `src/state.ts`: the OpenCode client, Slack helpers, and the thread-to-session map, each as an Effect service.
+- `src/config.ts`: settings from `.env`.
 
 ## Manifest
 

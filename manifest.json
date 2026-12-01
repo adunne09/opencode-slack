@@ -1,0 +1,44 @@
+{
+  "_metadata": {
+    "major_version": 1,
+    "minor_version": 1
+  },
+  "display_information": {
+    "name": "OpenCode Remote",
+    "description": "Personal remote control for OpenCode running on your own machine.",
+    "long_description": "OpenCode Remote is a personal, single-user bot. You send it a DM, and it passes the message to the OpenCode coding agent running on your machine, then posts the agent's progress and reply back in the same DM thread. It only responds to one configured user, only reads DMs sent to the bot, and has no access to channels or other conversations. It has no user token and never posts as you. It runs locally over Socket Mode with no public endpoint.",
+    "background_color": "#211e1e"
+  },
+  "features": {
+    "app_home": {
+      "home_tab_enabled": false,
+      "messages_tab_enabled": true,
+      "messages_tab_read_only_enabled": false
+    },
+    "bot_user": {
+      "display_name": "OpenCode Remote",
+      "always_online": false
+    }
+  },
+  "oauth_config": {
+    "scopes": {
+      "bot": [
+        "chat:write",
+        "im:history"
+      ]
+    }
+  },
+  "settings": {
+    "event_subscriptions": {
+      "bot_events": [
+        "message.im"
+      ]
+    },
+    "interactivity": {
+      "is_enabled": true
+    },
+    "org_deploy_enabled": false,
+    "socket_mode_enabled": true,
+    "token_rotation_enabled": false
+  }
+}

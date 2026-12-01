@@ -1,0 +1,10 @@
+.env
+.env.*
+!.env.example
+.slack/
+.DS_Store
+node_modules/
+__pycache__/
+.venv/
+state.json
+launchd/

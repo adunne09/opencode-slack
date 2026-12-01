@@ -1,7 +1,7 @@
 import { NodeRuntime } from "@effect/platform-node"
 import { AbsolutePath, Agent, Form, Model, Session, type OpenCodeEvent } from "@opencode/client/effect"
 import type { AllMiddlewareArgs, BlockAction, ButtonAction, SlackActionMiddlewareArgs } from "@slack/bolt"
-import { DateTime, Effect, Layer, Stream } from "effect"
+import { Effect, Layer, Stream } from "effect"
 import { homedir } from "node:os"
 import { config } from "./config.ts"
 import { OpenCodeApi } from "./opencode.ts"
@@ -263,15 +263,6 @@ const answerForm = Effect.fn("answerForm")(function* (args: ButtonArgs) {
 
 // ---------- Existing sessions ----------
 
-function ago(time: number) {
-  const minutes = Math.round((Date.now() - time) / 60_000)
-  if (minutes < 1) return "just now"
-  if (minutes < 60) return `${minutes}m ago`
-  const hours = Math.round(minutes / 60)
-  if (hours < 24) return `${hours}h ago`
-  return `${Math.round(hours / 24)}d ago`
-}
-
 function home(path: string) {
   const dir = homedir()
   return path === dir || path.startsWith(`${dir}/`) ? `~${path.slice(dir.length)}` : path
@@ -279,7 +270,6 @@ function home(path: string) {
 
 const listSessions = Effect.fn("listSessions")(function* (channel: string, search?: string) {
   const opencode = yield* OpenCodeApi
-  const threads = yield* Threads
   const result = yield* opencode.session.list({ limit: 10, order: "desc", parentID: null, archived: false, search })
   if (!result.data.length) {
     yield* call((client) =>
@@ -287,18 +277,17 @@ const listSessions = Effect.fn("listSessions")(function* (channel: string, searc
     )
     return
   }
+  // One button per row, labelled with the session title.
   const blocks = result.data.map((session) => ({
-    type: "section",
-    text: {
-      type: "mrkdwn",
-      text: `*${escape(short(session.title || "Untitled", 80))}*\n\`${escape(home(session.location.directory))}\` · ${ago(DateTime.toEpochMillis(session.time.updated))}${threads.bySession(session.id) ? " · in Slack" : ""}`,
-    },
-    accessory: {
-      type: "button",
-      text: { type: "plain_text", text: "Open here" },
-      action_id: "attach",
-      value: session.id,
-    },
+    type: "actions",
+    elements: [
+      {
+        type: "button",
+        text: { type: "plain_text", text: short(session.title || "Untitled", 75) },
+        action_id: "attach",
+        value: session.id,
+      },
+    ],
   }))
   yield* call((client) => client.chat.postMessage({ channel, text: "Recent OpenCode sessions", blocks: blocks as never }))
 })

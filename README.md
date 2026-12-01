@@ -37,7 +37,7 @@ The LaunchAgent is machine-specific config, so it's not in this repo. Point it a
 ## Using it
 
 - A new DM starts a new session in `OPENCODE_DIRECTORY`.
-- Send `sessions` (or `sessions <search>`) to list recent sessions with an "Open here" button each, or send a session ID (`ses_…`, optionally after `attach`). This works for sessions started anywhere, such as the OpenCode app or terminal. Picking one from the list replaces the list with that session, and its thread starts there.
+- Send `sessions` (or `sessions <search>`) to list recent sessions as buttons labelled with their titles, or send a session ID (`ses_…`, optionally after `attach`). This works for sessions started anywhere, such as the OpenCode app or terminal. Picking one from the list replaces the list with that session, and its thread starts there.
 - Each session has one thread. Replies in that thread go to the session, and `stop` interrupts it. Opening a session again moves it to a new thread.
 - Opening a session posts its latest message and answer as a catch-up.
 - While a session is working, a "Working…" message at the bottom of the thread counts up the minutes. It's removed when the answer arrives, and while the agent waits on a button.

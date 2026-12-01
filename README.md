@@ -1,6 +1,6 @@
 # opencode-slack
 
-Control OpenCode on your machine from Slack. DM the bot, and it starts an OpenCode session, posts tool progress and the reply in the thread, and asks for approvals with buttons.
+Control OpenCode on your machine from Slack. DM the bot to start a session or open an existing one. Each session gets its own thread, which shows your messages and the agent's answers, with buttons for approvals.
 
 - Bot scopes: `chat:write`, `im:history`. Bot event: `message.im`. Socket Mode, no user token, no public endpoint.
 - Based on the removed `packages/slack` from [anomalyco/opencode](https://github.com/anomalyco/opencode/tree/97ccafce3bc294cc6b8f43e628acfc4e9c62f273/packages/slack), ported to the V2 client (`@opencode/client`). It connects to the existing OpenCode background service instead of starting its own server, so Slack sessions also show up in the OpenCode app.
@@ -37,11 +37,14 @@ The LaunchAgent is machine-specific config, so it's not in this repo. Point it a
 ## Using it
 
 - A new DM starts a new session in `OPENCODE_DIRECTORY`.
-- Replies in that thread go to the same session.
-- `stop` in a thread interrupts the session. `help` in a new DM shows these notes.
-- Permission requests and questions from the agent show up as buttons in the thread.
+- Send `sessions` (or `sessions <search>`) to list recent sessions with an "Open here" button each, or send a session ID (`ses_…`, optionally after `attach`). This works for sessions started anywhere, such as the OpenCode app or terminal.
+- Each session has one thread. Replies in that thread go to the session, and `stop` interrupts it. Opening a session again moves it to a new thread.
+- Opening a session posts its latest message and answer as a catch-up.
+- The thread only shows messages: your messages, including ones you type in another OpenCode client, and the agent's final answer for each turn. Tool calls and in-between narration aren't posted.
+- Permission requests and questions from the agent show up as buttons in the thread. Errors and interruptions get a short note.
+- `help` in a new DM shows these notes.
 - Only `SLACK_ALLOWED_USER_ID` is listened to. Everyone else is ignored.
-- Actions in `OPENCODE_ASK_FIRST` always ask first, even if the global config allows them. Use it for tools that post to Slack as you.
+- Actions in `OPENCODE_ASK_FIRST` always ask first in sessions started from Slack, even if the global config allows them. Use it for tools that post to Slack as you. Sessions opened from elsewhere keep their own permissions.
 
 Sessions use your normal OpenCode permissions otherwise. OpenCode's default policy allows shell commands and edits without asking.
 

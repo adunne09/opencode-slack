@@ -95,73 +95,31 @@ function short(text: string, max = 120) {
   return line.length > max ? `${line.slice(0, max - 1)}…` : line
 }
 
-// ---------- Per-run progress ----------
+// ---------- Replies ----------
 
-type Tool = { name: string; detail?: string; status: "running" | "done" | "failed" }
-type Run = {
-  statusTs?: string
-  tools: Map<string, Tool>
-  text: string[]
-  timer?: ReturnType<typeof setTimeout>
-}
+// Only the agent's final answer is posted. Text written before a tool call is
+// narration ("Let me check…"), so it's dropped once the agent calls a tool.
+type Reply = { text: string[]; fallback?: string }
 
-const runs = new Map<string, Run>()
+const replies = new Map<string, Reply>()
 
-function run(sessionID: string) {
-  let current = runs.get(sessionID)
+function reply(sessionID: string) {
+  let current = replies.get(sessionID)
   if (!current) {
-    current = { tools: new Map(), text: [] }
-    runs.set(sessionID, current)
+    current = { text: [] }
+    replies.set(sessionID, current)
   }
   return current
 }
 
-function toolDetail(input: Record<string, unknown>) {
-  const value = input.command ?? input.filePath ?? input.path ?? input.pattern ?? input.url ?? input.query
-  return typeof value === "string" ? short(value, 80) : undefined
-}
-
-function statusText(current: Run, final?: string) {
-  const icon = { running: "⏳", done: "✓", failed: "✗" }
-  const lines = [...current.tools.values()]
-    .slice(-15)
-    .map((tool) => `${icon[tool.status]} \`${tool.name}\`${tool.detail ? ` ${escape(tool.detail)}` : ""}`)
-  const hidden = current.tools.size - 15
-  if (hidden > 0) lines.unshift(`_…${hidden} earlier tool calls_`)
-  return [final ?? "_Working…_", ...lines].join("\n")
-}
-
-function scheduleStatus(sessionID: string) {
-  const current = runs.get(sessionID)
+async function finish(sessionID: string, note?: string) {
+  const current = replies.get(sessionID)
   const thread = state.bySession(sessionID)
-  if (!current || !thread || current.timer) return
-  current.timer = setTimeout(() => {
-    current.timer = undefined
-    void updateStatus(thread, current)
-  }, 1500)
-}
-
-async function updateStatus(thread: Thread, current: Run, final?: string) {
-  const text = statusText(current, final)
-  if (!current.statusTs) {
-    current.statusTs = await post(thread, text)
-    return
-  }
-  await app.client.chat.update({ channel: thread.channel, ts: current.statusTs, text }).catch(() => {})
-}
-
-async function finish(sessionID: string, outcome: string) {
-  const current = runs.get(sessionID)
-  const thread = state.bySession(sessionID)
-  runs.delete(sessionID)
-  if (!current || !thread) return
-  if (current.timer) clearTimeout(current.timer)
-  if (current.statusTs || current.tools.size) {
-    const count = current.tools.size
-    await updateStatus(thread, current, `${outcome}${count ? ` · ${count} tool call${count === 1 ? "" : "s"}` : ""}`)
-  }
-  const reply = current.text.join("\n\n").trim()
-  if (reply) await postMarkdown(thread, reply)
+  replies.delete(sessionID)
+  if (!thread) return
+  const text = current?.text.join("\n\n").trim() || current?.fallback
+  if (text) await postMarkdown(thread, text)
+  if (note) await post(thread, note)
 }
 
 // ---------- OpenCode events ----------
@@ -185,41 +143,35 @@ async function handle(event: OpenCodeEvent) {
   const isRoot = thread.sessionID === sessionID
 
   switch (event.type) {
+    case "session.inbox.enqueued": {
+      // Messages typed in another OpenCode client are mirrored into the thread.
+      const item = event.data.item
+      if (!isRoot || item.type !== "user" || item.payload.metadata?.source === "slack") return
+      if (item.payload.text.trim()) await postMarkdown(thread, quote(item.payload.text))
+      return
+    }
     case "session.tool.input.started": {
       if (!isRoot) return
-      run(sessionID).tools.set(event.data.id, { name: event.data.name, status: "running" })
-      scheduleStatus(sessionID)
-      return
-    }
-    case "session.tool.called": {
-      const tool = runs.get(sessionID)?.tools.get(event.data.id)
-      if (tool) tool.detail = toolDetail(event.data.input)
-      scheduleStatus(sessionID)
-      return
-    }
-    case "session.tool.success":
-    case "session.tool.failed": {
-      const tool = runs.get(sessionID)?.tools.get(event.data.id)
-      if (tool) tool.status = event.type === "session.tool.success" ? "done" : "failed"
-      scheduleStatus(sessionID)
+      const current = reply(sessionID)
+      const said = current.text.join("\n\n").trim()
+      if (said) current.fallback = said
+      current.text = []
       return
     }
     case "session.text.ended": {
-      if (isRoot && event.data.text.trim()) run(sessionID).text.push(event.data.text)
+      if (isRoot && event.data.text.trim()) reply(sessionID).text.push(event.data.text)
       return
     }
     case "session.execution.succeeded": {
-      if (isRoot) await finish(sessionID, "Done")
+      if (isRoot) await finish(sessionID)
       return
     }
     case "session.execution.failed": {
-      if (!isRoot) return
-      await finish(sessionID, "Failed")
-      await post(thread, `:warning: ${escape(event.data.error.message)}`)
+      if (isRoot) await finish(sessionID, `:warning: ${escape(event.data.error.message)}`)
       return
     }
     case "session.execution.interrupted": {
-      if (isRoot) await finish(sessionID, `Stopped (${event.data.reason})`)
+      if (isRoot) await finish(sessionID, event.data.reason === "user" ? "_Stopped._" : `_Stopped (${event.data.reason})._`)
       return
     }
     case "permission.asked": {
@@ -231,6 +183,14 @@ async function handle(event: OpenCodeEvent) {
       return
     }
   }
+}
+
+function quote(text: string, label = "You, in OpenCode") {
+  return `**${label}:**\n${text
+    .trim()
+    .split("\n")
+    .map((line) => `> ${line}`)
+    .join("\n")}`
 }
 
 async function listen() {
@@ -345,14 +305,89 @@ app.action<BlockAction<ButtonAction>>(/^form_/, async ({ ack, body, action, resp
   }
 })
 
+// ---------- Existing sessions ----------
+
+function ago(time: number) {
+  const minutes = Math.round((Date.now() - time) / 60_000)
+  if (minutes < 1) return "just now"
+  if (minutes < 60) return `${minutes}m ago`
+  const hours = Math.round(minutes / 60)
+  if (hours < 24) return `${hours}h ago`
+  return `${Math.round(hours / 24)}d ago`
+}
+
+function home(path: string) {
+  const dir = homedir()
+  return path === dir || path.startsWith(`${dir}/`) ? `~${path.slice(dir.length)}` : path
+}
+
+async function listSessions(channel: string, search?: string) {
+  const result = await opencode.session.list({ limit: 10, order: "desc", parentID: null, archived: false, search })
+  if (!result.data.length) {
+    await app.client.chat.postMessage({ channel, text: search ? `No sessions match "${search}".` : "No sessions yet." })
+    return
+  }
+  const blocks = result.data.map((session) => ({
+    type: "section",
+    text: {
+      type: "mrkdwn",
+      text: `*${escape(short(session.title || "Untitled", 80))}*\n\`${escape(home(session.location.directory))}\` · ${ago(session.time.updated)}${state.bySession(session.id) ? " · in Slack" : ""}`,
+    },
+    accessory: {
+      type: "button",
+      text: { type: "plain_text", text: "Open here" },
+      action_id: "attach",
+      value: session.id,
+    },
+  }))
+  await app.client.chat.postMessage({ channel, text: "Recent OpenCode sessions", blocks: blocks as never })
+}
+
+// Gives the session a fresh thread in the DM, catches it up with the latest
+// exchange, and from then on mirrors it both ways. A session only ever has one
+// thread, so attaching again moves it.
+async function attach(channel: string, sessionID: string) {
+  const session = await opencode.session.get({ sessionID })
+  const previous = state.bySession(sessionID)
+  const root = await app.client.chat.postMessage({
+    channel,
+    text: `*${escape(short(session.title || "Untitled", 120))}*\n\`${escape(home(session.location.directory))}\``,
+  })
+  if (!root.ts) return
+  const thread = state.add({ sessionID, channel, thread: root.ts })
+  if (previous && previous.thread !== root.ts) {
+    await app.client.chat
+      .postMessage({ channel: previous.channel, thread_ts: previous.thread, text: "_This session moved to a newer thread._" })
+      .catch(() => {})
+  }
+
+  const recent = await opencode.message.list({ sessionID, limit: 30, order: "desc" })
+  const user = recent.data.find((message) => message.type === "user")
+  const answer = recent.data
+    .filter((message) => message.type === "assistant")
+    .map((message) => message.content.flatMap((part) => (part.type === "text" && part.text.trim() ? [part.text] : [])).join("\n\n"))
+    .find(Boolean)
+  if (user?.text.trim()) await postMarkdown(thread, quote(user.text, user.metadata?.source === "slack" ? "You" : undefined))
+  if (answer) await postMarkdown(thread, answer)
+}
+
+app.action<BlockAction<ButtonAction>>("attach", async ({ ack, body, action, respond }) => {
+  await ack()
+  if (body.user.id !== config.allowedUser || !body.channel?.id || !action.value) return
+  await attach(body.channel.id, action.value).catch((error) =>
+    respond({ replace_original: false, text: `:warning: Couldn't open that session: ${String(error)}` }),
+  )
+})
+
 // ---------- Incoming DMs ----------
 
 const help = [
   "*OpenCode*",
   "• Send a new message to start a new OpenCode session.",
-  "• Reply in its thread to keep talking to the same session.",
-  "• Reply `stop` in a thread to interrupt it.",
-  `• Sessions start in \`${config.directory}\` and show up in your OpenCode app too.`,
+  "• Send `sessions` (or `sessions <search>`) to pick an existing one, or send its ID (`ses_…`).",
+  "• Each session gets one thread. Reply in it to keep going, or reply `stop` to interrupt.",
+  "• Messages you send from the OpenCode app also show up in the thread.",
+  `• New sessions start in \`${home(config.directory)}\`.`,
 ].join("\n")
 
 function modelRef() {
@@ -371,9 +406,23 @@ app.message(async ({ message, say }) => {
   const threadTs = ("thread_ts" in message && message.thread_ts) || message.ts
   const existing = state.byThread(message.channel, threadTs)
 
-  if (!existing && /^(help|\?)$/i.test(text)) {
-    await say({ text: help })
-    return
+  if (!existing) {
+    if (/^(help|\?)$/i.test(text)) {
+      await say({ text: help })
+      return
+    }
+    const list = text.match(/^sessions(?:\s+(.+))?$/i)
+    if (list) {
+      await listSessions(message.channel, list[1]?.trim())
+      return
+    }
+    const id = text.match(/^(?:attach\s+)?(ses_[A-Za-z0-9]+)$/)
+    if (id?.[1]) {
+      await attach(message.channel, id[1]).catch((error) =>
+        say({ text: `:warning: Couldn't open \`${id[1]}\`: ${escape(String(error))}` }),
+      )
+      return
+    }
   }
 
   if (existing && /^(stop|cancel|interrupt)$/i.test(text)) {
@@ -399,14 +448,11 @@ app.message(async ({ message, say }) => {
       permissions: config.askFirst.map((action) => ({ action, resource: "*", effect: "ask" as const })),
     })
     thread = state.add({ sessionID: session.id, channel: message.channel, thread: threadTs })
-    await post(thread, `Started \`${session.id}\` in \`${config.directory}\`. Reply here to continue, or \`stop\` to interrupt.`)
   }
 
-  run(thread.sessionID)
   try {
-    await opencode.session.prompt({ sessionID: thread.sessionID, text })
+    await opencode.session.prompt({ sessionID: thread.sessionID, text, metadata: { source: "slack" } })
   } catch (error) {
-    runs.delete(thread.sessionID)
     await post(thread, `:warning: Couldn't send that to OpenCode: ${escape(String(error))}`)
   }
 })

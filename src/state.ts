@@ -10,9 +10,10 @@ export type Thread = {
   pendingForm?: PendingForm
 }
 
-// Maps Slack DM threads to OpenCode sessions, and saves them so threads keep
-// working after a restart. Child sessions (subagents) point at their root
-// thread so their permission requests and questions reach Slack too.
+// Maps Slack DM threads to OpenCode sessions, one thread per session, and saves
+// them so threads keep working after a restart. Child sessions (subagents)
+// point at their root thread so their permission requests and questions reach
+// Slack too.
 export class State {
   private threads = new Map<string, Thread>()
   private sessions = new Map<string, Thread>()
@@ -40,6 +41,8 @@ export class State {
   }
 
   add(thread: Thread) {
+    const previous = this.sessions.get(thread.sessionID)
+    if (previous) this.threads.delete(`${previous.channel}:${previous.thread}`)
     this.index(thread)
     this.save()
     return thread

@@ -98,7 +98,6 @@ const handle = Effect.fn("handle")(function* (event: OpenCodeEvent) {
       if (thread.quiet) return
       threads.setQuiet(thread, true)
       yield* working.hide(sessionID)
-      yield* post(thread, "_Continued outside Slack. Reply here to pick it back up._").pipe(Effect.ignore)
       return
     }
     case "session.execution.started": {

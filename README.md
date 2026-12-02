@@ -42,7 +42,7 @@ The LaunchAgent is machine-specific config, so it's not in this repo. Point it a
 - Opening a session posts its latest message and answer as a catch-up.
 - While a session is working, a "Working…" message at the bottom of the thread counts up the minutes. It's removed when the answer arrives, and while the agent waits on a button.
 - The thread only shows the agent's final answer for each turn. Tool calls and in-between narration aren't posted.
-- The thread follows where you're working. If your latest message in the session came from another client, such as the OpenCode app, the thread goes quiet: it posts one note and then nothing (no answers, "Working…" or buttons) until you reply in the thread again. A session you open from elsewhere starts quiet in the same way.
+- The thread follows where you're working. If your latest message in the session came from another client, such as the OpenCode app, the thread goes quiet: it posts nothing (no answers, "Working…" or buttons) until you reply in the thread again. A session you open from elsewhere starts quiet in the same way.
 - Permission requests and questions from the agent show up as buttons in the thread. Errors and interruptions get a short note.
 - `help` in a new DM shows these notes.
 - Only `SLACK_ALLOWED_USER_ID` is listened to. Everyone else is ignored.

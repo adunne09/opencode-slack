@@ -1,6 +1,6 @@
 import { Context, Effect, Layer } from "effect"
 import { existsSync } from "node:fs"
-import { readFile, writeFile } from "node:fs/promises"
+import { readFile, rename, writeFile } from "node:fs/promises"
 import { fileURLToPath } from "node:url"
 
 export type PendingForm = { sessionID: string; formID: string; key: string }
@@ -25,6 +25,7 @@ export class State {
   private threads = new Map<string, Thread>()
   private sessions = new Map<string, Thread>()
   private file: string
+  private saving: Promise<void> = Promise.resolve()
 
   private constructor(file: string) {
     this.file = file
@@ -84,8 +85,15 @@ export class State {
     this.sessions.set(thread.sessionID, thread)
   }
 
+  // Saves run one at a time, and each replaces the file in one step, so
+  // overlapping saves can't leave a half-written file behind.
   private save() {
-    void writeFile(this.file, JSON.stringify([...this.threads.values()], null, 2), { mode: 0o600 })
+    const data = JSON.stringify([...this.threads.values()], null, 2)
+    const temp = `${this.file}.tmp`
+    this.saving = this.saving
+      .then(() => writeFile(temp, data, { mode: 0o600 }))
+      .then(() => rename(temp, this.file))
+      .catch((error) => console.error("Couldn't save state:", error))
   }
 }
 

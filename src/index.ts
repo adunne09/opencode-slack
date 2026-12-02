@@ -296,6 +296,43 @@ const listSessions = Effect.fn("listSessions")(function* (channel: string, searc
   yield* call((client) => client.chat.postMessage({ channel, text: "Recent OpenCode sessions", blocks: blocks as never }))
 })
 
+// The session's latest message from you, and the agent's final answer to it.
+// While the session is running that answer isn't finished, so `previous` is
+// the answer to the message before it.
+const latestExchange = Effect.fn("latestExchange")(function* (sessionID: Session.ID) {
+  const opencode = yield* OpenCodeApi
+  const running = sessionID in (yield* opencode.session.active())
+  // Newest first.
+  const recent = yield* opencode.message.list({ sessionID, limit: 100, order: "desc" })
+  const latest = recent.data.findIndex((message) => message.type === "user")
+  const found = recent.data[latest]
+  const finalAnswer = (messages: typeof recent.data) =>
+    messages
+      .flatMap((message) => (message.type === "assistant" ? [message] : []))
+      .map((message) =>
+        message.content.flatMap((part) => (part.type === "text" && part.text.trim() ? [part.text] : [])).join("\n\n"),
+      )
+      .find(Boolean)
+  const current = finalAnswer(latest === -1 ? recent.data : recent.data.slice(0, latest))
+  const user = found?.type === "user" ? found : undefined
+  return {
+    running,
+    user,
+    answer: running ? undefined : current,
+    previous: latest === -1 ? undefined : finalAnswer(recent.data.slice(latest + 1)),
+  }
+})
+
+// `last` in a thread: posts the agent's latest answer, wherever it came from.
+// It's only a look, so a quiet thread stays quiet.
+const postLast = Effect.fn("postLast")(function* (thread: Thread) {
+  const { running, answer, previous } = yield* latestExchange(Session.ID.make(thread.sessionID))
+  const text = running
+    ? [previous, "_Still working on your latest message._"].filter(Boolean).join("\n\n")
+    : answer || "_No answer yet._"
+  yield* postMarkdown(thread, text)
+})
+
 // Gives the session a fresh thread in the DM and catches it up with the latest
 // exchange. The thread starts quiet unless that message came from Slack, so a
 // run you started elsewhere stays there until you reply. A session only ever has one
@@ -317,27 +354,15 @@ const attach = Effect.fn("attach")(function* (channel: string, id: string, repla
   if (previous && previous.thread !== rootTs) yield* working.hide(sessionID)
   const thread = threads.add({ sessionID, channel, thread: rootTs })
 
-  // Newest first. A running session's latest answer is still in progress, so
-  // it arrives when the run ends instead.
-  const running = sessionID in (yield* opencode.session.active())
-  const recent = yield* opencode.message.list({ sessionID, limit: 30, order: "desc" })
-  const latest = recent.data.findIndex((message) => message.type === "user")
-  const user = recent.data[latest]
-  const answer = running
-    ? undefined
-    : recent.data
-        .slice(0, latest === -1 ? undefined : latest)
-        .flatMap((message) => (message.type === "assistant" ? [message] : []))
-        .map((message) =>
-          message.content.flatMap((part) => (part.type === "text" && part.text.trim() ? [part.text] : [])).join("\n\n"),
-        )
-        .find(Boolean)
+  // A running session's latest answer is still in progress, so it arrives
+  // when the run ends instead.
+  const { running, user, answer } = yield* latestExchange(sessionID)
   const catchUp = [
-    user?.type === "user" && user.text.trim() ? quote(user.text, user.metadata?.source === "slack" ? "You" : undefined) : undefined,
+    user?.text.trim() ? quote(user.text, user.metadata?.source === "slack" ? "You" : undefined) : undefined,
     answer,
   ].filter(Boolean)
   if (catchUp.length) yield* postMarkdown(thread, catchUp.join("\n\n"))
-  threads.setQuiet(thread, user?.type === "user" && user.metadata?.source !== "slack")
+  threads.setQuiet(thread, !!user && user.metadata?.source !== "slack")
   if (running) yield* working.start(sessionID)
 })
 
@@ -347,7 +372,7 @@ const help = [
   "*OpenCode*",
   "• Send a new message to start a new OpenCode session.",
   "• Send `sessions` (or `sessions <search>`) to pick an existing one, or send its ID (`ses_…`).",
-  "• Each session gets one thread. Reply in it to keep going, or reply `stop` to interrupt.",
+  "• Each session gets one thread. Reply in it to keep going, reply `stop` to interrupt, or reply `last` to see the agent's latest answer.",
   "• If you carry on in the OpenCode app, the thread goes quiet until you reply in it again.",
   `• New sessions start in \`${home(config.directory)}\`.`,
 ].join("\n")
@@ -374,6 +399,8 @@ const onMessage = Effect.fn("onMessage")(function* (channel: string, text: strin
       )
     }
   }
+
+  if (existing && /^last$/i.test(text)) return yield* postLast(existing)
 
   if (existing && /^(stop|cancel|interrupt)$/i.test(text)) {
     return yield* opencode.session.interrupt({ sessionID: Session.ID.make(existing.sessionID) })

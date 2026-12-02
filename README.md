@@ -38,12 +38,12 @@ The LaunchAgent is machine-specific config, so it's not in this repo. Point it a
 
 - A new DM starts a new session in `OPENCODE_DIRECTORY`.
 - Send `sessions` (or `sessions <search>`) to list recent sessions as buttons labelled with their titles, or send a session ID (`ses_…`, optionally after `attach`). This works for sessions started anywhere, such as the OpenCode app or terminal. Picking one from the list replaces the list with that session, and its thread starts there.
-- Each session has one thread. Replies in that thread go to the session, and `stop` interrupts it. Opening a session again moves it to a new thread.
-- Opening a session posts its latest message and answer as a catch-up.
+- Each session has one thread. Replies in that thread go to the session, and `stop` interrupts it. Opening a session again moves it to a new thread; the old thread isn't told.
+- Opening a session posts its latest message and answer as one catch-up message.
 - While a session is working, a "Working…" message at the bottom of the thread counts up the minutes. It's removed when the answer arrives, and while the agent waits on a button.
 - The thread only shows the agent's final answer for each turn. Tool calls and in-between narration aren't posted.
 - The thread follows where you're working. If your latest message in the session came from another client, such as the OpenCode app, the thread goes quiet: it posts nothing (no answers, "Working…" or buttons) until you reply in the thread again. A session you open from elsewhere starts quiet in the same way.
-- Permission requests and questions from the agent show up as buttons in the thread. Errors and interruptions get a short note.
+- Permission requests and questions from the agent show up as buttons in the thread. Errors are added to the end of the answer. Stopping a run with `stop` posts nothing. Every post is a notification, so the bot keeps them to a minimum.
 - `help` in a new DM shows these notes.
 - Only `SLACK_ALLOWED_USER_ID` is listened to. Everyone else is ignored.
 - Actions in `OPENCODE_ASK_FIRST` always ask first in sessions started from Slack, even if the global config allows them. Use it for tools that post to Slack as you. Sessions opened from elsewhere keep their own permissions.

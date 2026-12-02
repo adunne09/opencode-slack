@@ -36,9 +36,9 @@ const finish = Effect.fn("finish")(function* (sessionID: string, note?: string) 
   yield* working.stop(sessionID)
   const thread = threads.bySession(sessionID)
   if (!thread || thread.quiet) return
-  const text = current?.text.join("\n\n").trim() || current?.fallback
+  // The answer and any note go out as one message, so one notification.
+  const text = [current?.text.join("\n\n").trim() || current?.fallback, note].filter(Boolean).join("\n\n")
   if (text) yield* postMarkdown(thread, text)
-  if (note) yield* post(thread, note)
 })
 
 function quote(text: string, label = "You, in OpenCode") {
@@ -121,11 +121,11 @@ const handle = Effect.fn("handle")(function* (event: OpenCodeEvent) {
       return
     }
     case "session.execution.failed": {
-      if (isRoot) yield* finish(sessionID, `:warning: ${escape(event.data.error.message)}`)
+      if (isRoot) yield* finish(sessionID, `⚠️ ${event.data.error.message}`)
       return
     }
     case "session.execution.interrupted": {
-      if (isRoot) yield* finish(sessionID, event.data.reason === "user" ? "_Stopped._" : `_Stopped (${event.data.reason})._`)
+      if (isRoot) yield* finish(sessionID, event.data.reason === "user" ? undefined : `_Stopped (${event.data.reason})._`)
       return
     }
     case "permission.asked": {
@@ -314,10 +314,7 @@ const attach = Effect.fn("attach")(function* (channel: string, id: string, repla
     ? (yield* call((client) => client.chat.update({ channel, ts: replace, text, blocks }))).ts
     : (yield* call((client) => client.chat.postMessage({ channel, text, blocks }))).ts
   if (!rootTs) return
-  if (previous && previous.thread !== rootTs) {
-    yield* working.hide(sessionID)
-    yield* post(previous, "_This session moved to a newer thread._").pipe(Effect.ignore)
-  }
+  if (previous && previous.thread !== rootTs) yield* working.hide(sessionID)
   const thread = threads.add({ sessionID, channel, thread: rootTs })
 
   // Newest first. A running session's latest answer is still in progress, so
@@ -335,10 +332,11 @@ const attach = Effect.fn("attach")(function* (channel: string, id: string, repla
           message.content.flatMap((part) => (part.type === "text" && part.text.trim() ? [part.text] : [])).join("\n\n"),
         )
         .find(Boolean)
-  if (user?.type === "user" && user.text.trim()) {
-    yield* postMarkdown(thread, quote(user.text, user.metadata?.source === "slack" ? "You" : undefined))
-  }
-  if (answer) yield* postMarkdown(thread, answer)
+  const catchUp = [
+    user?.type === "user" && user.text.trim() ? quote(user.text, user.metadata?.source === "slack" ? "You" : undefined) : undefined,
+    answer,
+  ].filter(Boolean)
+  if (catchUp.length) yield* postMarkdown(thread, catchUp.join("\n\n"))
   threads.setQuiet(thread, user?.type === "user" && user.metadata?.source !== "slack")
   if (running) yield* working.start(sessionID)
 })

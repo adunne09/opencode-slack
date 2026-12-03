@@ -15,6 +15,9 @@ export type Thread = {
   // Your latest message in the session came from another client, so the
   // thread is left alone until you reply in Slack again.
   quiet?: boolean
+  // You sent `last` while the agent was working, so the answer to that run is
+  // posted even though the thread is quiet.
+  followUp?: boolean
 }
 
 // Maps Slack DM threads to OpenCode sessions, one thread per session, and saves
@@ -72,6 +75,12 @@ export class State {
   setQuiet(thread: Thread, quiet: boolean) {
     if (Boolean(thread.quiet) === quiet) return
     thread.quiet = quiet || undefined
+    this.save()
+  }
+
+  setFollowUp(thread: Thread, followUp: boolean) {
+    if (Boolean(thread.followUp) === followUp) return
+    thread.followUp = followUp || undefined
     this.save()
   }
 

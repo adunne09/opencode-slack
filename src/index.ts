@@ -35,9 +35,18 @@ const finish = Effect.fn("finish")(function* (sessionID: string, note?: string) 
   replies.delete(sessionID)
   yield* working.stop(sessionID)
   const thread = threads.bySession(sessionID)
-  if (!thread || thread.quiet) return
+  if (!thread) return
+  const followUp = thread.followUp
+  threads.setFollowUp(thread, false)
+  if (thread.quiet && !followUp) return
+  // If the bot restarted mid-run it missed the answer's text, so a follow-up
+  // reads it back from the session instead.
+  const answer =
+    current?.text.join("\n\n").trim() ||
+    current?.fallback ||
+    (followUp ? (yield* latestExchange(Session.ID.make(sessionID)).pipe(Effect.orElseSucceed(() => undefined)))?.answer : undefined)
   // The answer and any note go out as one message, so one notification.
-  const text = [current?.text.join("\n\n").trim() || current?.fallback, note].filter(Boolean).join("\n\n")
+  const text = [answer, note].filter(Boolean).join("\n\n")
   if (text) yield* postMarkdown(thread, text)
 })
 
@@ -324,11 +333,14 @@ const latestExchange = Effect.fn("latestExchange")(function* (sessionID: Session
 })
 
 // `last` in a thread: posts the agent's latest answer, wherever it came from.
-// It's only a look, so a quiet thread stays quiet.
+// It's only a look, so a quiet thread stays quiet, but if the agent is still
+// working, that run's answer is posted once it finishes.
 const postLast = Effect.fn("postLast")(function* (thread: Thread) {
+  const threads = yield* Threads
   const { running, answer, previous } = yield* latestExchange(Session.ID.make(thread.sessionID))
+  if (running) threads.setFollowUp(thread, true)
   const text = running
-    ? [previous, "_Still working on your latest message._"].filter(Boolean).join("\n\n")
+    ? [previous, "_Still working on your latest message. The answer will be posted here when it’s done._"].filter(Boolean).join("\n\n")
     : answer || "_No answer yet._"
   yield* postMarkdown(thread, text)
 })
@@ -451,7 +463,10 @@ const onMessage = Effect.fn("onMessage")(function* (channel: string, text: strin
 const syncQuiet = Effect.gen(function* () {
   const opencode = yield* OpenCodeApi
   const threads = yield* Threads
+  const active = yield* opencode.session.active().pipe(Effect.orElseSucceed(() => ({})))
   for (const thread of threads.all()) {
+    // A run that ended while the bot was down can't be followed up any more.
+    if (!(thread.sessionID in active)) threads.setFollowUp(thread, false)
     const latest = yield* opencode.message
       .list({ sessionID: Session.ID.make(thread.sessionID), limit: 1, order: "desc", type: "user" })
       .pipe(Effect.orElseSucceed(() => undefined))

@@ -377,9 +377,19 @@ const help = [
   `• New sessions start in \`${home(config.directory)}\`.`,
 ].join("\n")
 
-const model = config.model
+const fallbackModel = config.model
   ? { ...Model.Ref.parse(config.model), ...(config.variant ? { variant: Model.VariantID.make(config.variant) } : {}) }
   : undefined
+
+// New sessions use the model, including its variant, of the main session you
+// used most recently from any client. If none has one, the configured model.
+const recentModel = Effect.gen(function* () {
+  const opencode = yield* OpenCodeApi
+  const recent = yield* opencode.session
+    .list({ limit: 20, order: "desc", parentID: null })
+    .pipe(Effect.orElseSucceed(() => undefined))
+  return recent?.data.find((session) => session.model)?.model ?? fallbackModel
+})
 
 const onMessage = Effect.fn("onMessage")(function* (channel: string, text: string, threadTs: string) {
   const opencode = yield* OpenCodeApi
@@ -420,7 +430,7 @@ const onMessage = Effect.fn("onMessage")(function* (channel: string, text: strin
   if (!thread) {
     const session = yield* opencode.session.create({
       location: { directory: AbsolutePath.make(config.directory) },
-      model,
+      model: yield* recentModel,
       agent: config.agent ? Agent.ID.make(config.agent) : undefined,
       metadata: { source: "slack", channel, thread: threadTs },
       permissions: config.askFirst.map((action) => ({ action, resource: "*", effect: "ask" as const })),

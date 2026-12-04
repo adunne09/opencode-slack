@@ -48,7 +48,10 @@ The LaunchAgent is machine-specific config, so it's not in this repo. Point it a
 - Opening a session posts its latest message and answer as one catch-up message.
 - The thread only shows the agent's final answer for each turn. Tool calls and in-between narration aren't posted.
 - The thread follows where you're working. If your latest message in the session came from another client, such as the OpenCode app, the thread goes quiet: it posts nothing (no answers, status or buttons) until you reply in the thread again. A session you open from elsewhere starts quiet in the same way.
-- Permission requests and questions from the agent show up as buttons in the thread. Errors are added to the end of the answer. Interrupting a run posts nothing. Every post is a notification, so the bot keeps them to a minimum.
+- Permission requests show up as buttons in the thread. Questions show their options as buttons, or as checkboxes with **Submit** when you can pick several, plus **Write my own…**, which opens a Slack form where you can type your own answer. Questions with several parts, or that need a number, are answered in that form too. Once settled, from Slack or another client, the buttons come off and the message says how it went.
+- Replying in the thread while the agent is waiting on a question or permission skips it (a permission is rejected) and sends your message straight away. Otherwise the message would wait behind a question that's never answered.
+- A message you send while the agent is working waits until the run ends. If you interrupt the run instead, the bot sends it again so it isn't left in OpenCode's queue.
+- Errors are added to the end of the answer. Interrupting a run posts nothing. Every post is a notification, so the bot keeps them to a minimum.
 - Only `SLACK_ALLOWED_USER_ID` is listened to. Everyone else is ignored.
 - Actions in `OPENCODE_ASK_FIRST` always ask first in sessions started from Slack, even if the global config allows them. Use it for tools that post to Slack as you. Sessions opened from elsewhere keep their own permissions.
 

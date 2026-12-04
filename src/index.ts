@@ -65,6 +65,7 @@ const postAnswer = Effect.fn("postAnswer")(function* (thread: Thread, markdown: 
 })
 
 const finish = Effect.fn("finish")(function* (sessionID: string, note?: string) {
+  skipping.delete(sessionID)
   const threads = yield* Threads
   const working = yield* Working
   const current = replies.get(sessionID)
@@ -177,35 +178,69 @@ const handle = Effect.fn("handle")(function* (event: OpenCodeEvent) {
       return
     }
     case "session.execution.interrupted": {
-      if (isRoot) yield* finish(sessionID, event.data.reason === "user" ? undefined : `_Stopped (${event.data.reason})._`)
+      if (!isRoot) return
+      // Skipping a question for your message ends the run that asked it.
+      // That's expected, so it posts nothing.
+      if (skipping.delete(sessionID)) {
+        replies.delete(sessionID)
+        yield* finish(sessionID)
+      } else yield* finish(sessionID, event.data.reason === "user" ? undefined : `_Stopped (${event.data.reason})._`)
+      yield* redeliver(sessionID)
       return
     }
     case "session.renamed": {
       if (isRoot) yield* renameThread(thread, event.data.title)
       return
     }
+    // Questions and permission requests are tracked even in a quiet thread,
+    // so a reply from Slack can clear them out of the way.
     case "permission.asked": {
-      if (thread.quiet) return
+      const waiting = { kind: "permission" as const, sessionID, id: event.data.id }
+      if (thread.quiet) return threads.addWaiting(thread, waiting)
       yield* working.hide(thread.sessionID, true)
-      yield* askPermission(thread, event.data)
+      threads.addWaiting(thread, { ...waiting, ...(yield* askPermission(thread, event.data)) })
       return
     }
     case "form.created": {
-      if (thread.quiet) return
+      const waiting = { kind: "form" as const, sessionID, id: event.data.form.id }
+      if (thread.quiet) return threads.addWaiting(thread, waiting)
       yield* working.hide(thread.sessionID, true)
-      yield* askForm(thread, event.data.form)
+      threads.addWaiting(thread, { ...waiting, ...(yield* askForm(thread, event.data.form)) })
       return
     }
-    case "form.replied":
+    case "form.replied": {
+      yield* settled(thread, event.data.id, `*Answered:* ${escape(describeAnswer(event.data.answer))}`)
+      yield* working.show(thread.sessionID)
+      return
+    }
     case "form.cancelled": {
-      if (thread.pendingForm?.formID === event.data.id) threads.setPendingForm(thread, undefined)
+      yield* settled(thread, event.data.id, "_Skipped._")
       yield* working.show(thread.sessionID)
       return
     }
     case "permission.replied": {
+      const label = { once: "Allowed once", always: "Always allowed", reject: "Rejected" }[event.data.reply]
+      yield* settled(thread, event.data.requestID, `*${label}*`)
       yield* working.show(thread.sessionID)
       return
     }
+  }
+})
+
+// A message sent while the agent was busy waits in OpenCode's queue for the
+// run to end. If the run is interrupted instead, it stays queued until the next
+// message, so Slack messages in the queue are sent again to start a new run.
+const redeliver = Effect.fn("redeliver")(function* (sessionID: string) {
+  const opencode = yield* OpenCodeApi
+  const id = Session.ID.make(sessionID)
+  const queued = yield* opencode.session.inbox.list({ sessionID: id }).pipe(Effect.orElseSucceed(() => []))
+  for (const item of queued) {
+    if (item.type !== "user" || item.payload.metadata?.source !== "slack") continue
+    // If OpenCode delivered it in the meantime, it can't be cancelled.
+    const cancelled = yield* opencode.session.inbox
+      .cancel({ sessionID: id, inboxID: item.id })
+      .pipe(Effect.as(true), Effect.orElseSucceed(() => false))
+    if (cancelled) yield* opencode.session.prompt({ sessionID: id, text: item.payload.text, metadata: item.payload.metadata })
   }
 })
 
@@ -241,7 +276,7 @@ const askPermission = Effect.fn("askPermission")(function* (thread: Thread, perm
   const resources = permission.resources.map((resource) => `\`${escape(short(resource, 300))}\``).join("\n")
   const text = `*OpenCode wants to use \`${permission.action}\`*\n${resources}${permission.message ? `\n${escape(permission.message)}` : ""}`
   const value = JSON.stringify({ sessionID: permission.sessionID, requestID: permission.id })
-  yield* post(thread, `OpenCode wants to use ${permission.action}`, [
+  const ts = yield* post(thread, `OpenCode wants to use ${permission.action}`, [
     { type: "section", text: { type: "mrkdwn", text } },
     {
       type: "actions",
@@ -251,7 +286,67 @@ const askPermission = Effect.fn("askPermission")(function* (thread: Thread, perm
         { type: "button", text: { type: "plain_text", text: "Reject" }, style: "danger", action_id: "perm_reject", value },
       ],
     },
-  ])
+    skipNote,
+  ]).pipe(Effect.orElseSucceed(() => undefined))
+  return { ts, text }
+})
+
+// A reply in the thread while the agent waits on a question or permission
+// would otherwise sit in OpenCode's queue until the agent moves on, which it
+// can't until the question is answered. So the reply skips the question
+// first, and the agent gets the message right away.
+const skipNote = {
+  type: "context",
+  elements: [{ type: "mrkdwn", text: "Or reply in the thread to skip this and send a message instead." }],
+}
+
+// Once a question or permission is settled, from Slack or anywhere else, its
+// buttons come off and the message says how it went.
+const settled = Effect.fn("settled")(function* (thread: Thread, id: string, outcome: string) {
+  const threads = yield* Threads
+  const waiting = threads.removeWaiting(thread, id)
+  if (!waiting?.ts) return
+  const text = `${waiting.text ?? ""}\n${outcome}`.trim()
+  yield* call((client) =>
+    client.chat.update({
+      channel: thread.channel,
+      ts: waiting.ts!,
+      text: short(text, 3000),
+      blocks: [{ type: "section", text: { type: "mrkdwn", text: short(text, 3000) } }] as never,
+    }),
+  ).pipe(Effect.ignore)
+})
+
+function describeAnswer(answer: Record<string, unknown>) {
+  return Object.values(answer)
+    .map((value) => (Array.isArray(value) ? value.join(", ") : String(value)))
+    .join("; ")
+}
+
+// Clears whatever the agent is waiting on in this thread: open questions are
+// skipped and permission requests rejected. Checks OpenCode too, since a
+// question asked before the bot started isn't tracked.
+const skipping = new Set<string>()
+
+const skipWaiting = Effect.fn("skipWaiting")(function* (thread: Thread) {
+  const opencode = yield* OpenCodeApi
+  const sessionID = Session.ID.make(thread.sessionID)
+  const forms = yield* opencode.session.form.list({ sessionID }).pipe(Effect.orElseSucceed(() => []))
+  const permissions = yield* opencode.permission.list({ sessionID }).pipe(Effect.orElseSucceed(() => []))
+  const items = new Map<string, { kind: "form" | "permission"; sessionID: string }>()
+  for (const item of thread.waiting ?? []) items.set(item.id, item)
+  for (const form of forms) items.set(form.id, { kind: "form", sessionID: form.sessionID })
+  for (const permission of permissions) items.set(permission.id, { kind: "permission", sessionID: permission.sessionID })
+  if (items.size && thread.sessionID in (yield* opencode.session.active().pipe(Effect.orElseSucceed(() => ({}))))) {
+    skipping.add(thread.sessionID)
+  }
+  for (const [id, item] of items) {
+    const skip: Effect.Effect<void, unknown> =
+      item.kind === "form"
+        ? opencode.session.form.cancel({ sessionID: item.sessionID, formID: Form.ID.make(id) })
+        : opencode.permission.reply({ sessionID: Session.ID.make(item.sessionID), requestID: id as never, decision: "reject" })
+    yield* skip.pipe(Effect.catch((error) => Effect.logWarning(`Couldn't skip ${id}`, error)))
+  }
 })
 
 type ButtonArgs = SlackActionMiddlewareArgs<BlockAction<ButtonAction>> & AllMiddlewareArgs
@@ -266,10 +361,8 @@ const answerPermission = Effect.fn("answerPermission")(function* (args: ButtonAr
   const { action, body } = args
   const decision = decisions[action.action_id as keyof typeof decisions]
   const { sessionID, requestID } = JSON.parse(action.value ?? "{}")
-  const label = { once: "Allowed once", always: "Always allowed", reject: "Rejected" }[decision]
-  const original = (body.message?.blocks?.[0] as { text?: { text?: string } } | undefined)?.text?.text ?? ""
+  void body
   yield* opencode.permission.reply({ sessionID, requestID, decision }).pipe(
-    Effect.andThen(respond(args, { replace_original: true, text: `${original}\n*${label}*` })),
     Effect.catch((error) => respond(args, { replace_original: false, text: `:warning: Couldn't reply: ${describe(error)}` })),
   )
 })
@@ -277,60 +370,211 @@ const answerPermission = Effect.fn("answerPermission")(function* (args: ButtonAr
 // ---------- Questions (forms) ----------
 
 type Form = Extract<OpenCodeEvent, { type: "form.created" }>["data"]["form"]
+type Field = Form["fields"][number]
 
+type Answerable = Exclude<Field, { type: "external" }>
+const visible = (form: Form) =>
+  form.fields.filter((field): field is Answerable => field.type !== "external" && !field.hidden)
+const optionsOf = (field: Field) => ("options" in field && field.options) || []
+// Whether the field takes an answer you type yourself.
+const takesText = (field: Field) =>
+  (field.type === "string" && (!field.options?.length || field.custom !== false)) ||
+  (field.type === "multiselect" && field.custom !== false)
+
+const formValue = (form: Form) => JSON.stringify({ sessionID: form.sessionID, formID: form.id })
+
+// Questions show their options as buttons, or as checkboxes when you can pick
+// several, plus "Write my own…", which opens a form where you can type an
+// answer instead. A question with several fields, or one that needs a number,
+// is answered in that form.
 const askForm = Effect.fn("askForm")(function* (thread: Thread, form: Form) {
-  const threads = yield* Threads
-  const fields = form.fields.filter((field) => !("hidden" in field && field.hidden))
+  const fields = visible(form)
   const lines = [`*${escape(form.title)}*`]
   for (const field of fields) {
     lines.push(`• *${escape(field.title ?? field.key)}*${field.description ? ` ${escape(field.description)}` : ""}`)
+    for (const option of optionsOf(field)) {
+      if (option.description && option.description !== option.label) lines.push(`    ◦ *${escape(option.label)}:* ${escape(option.description)}`)
+    }
   }
-  const blocks: unknown[] = [{ type: "section", text: { type: "mrkdwn", text: lines.join("\n") } }]
+  for (const field of form.fields) {
+    if (field.type === "external") lines.push(`• <${field.url}|Open ${escape(field.title ?? field.key)}> to answer.`)
+  }
+  const text = short(lines.join("\n"), 3000)
+  const value = formValue(form)
+  const blocks: unknown[] = [{ type: "section", text: { type: "mrkdwn", text } }]
   const [only] = fields
-  const choices =
-    fields.length !== 1 || !only
-      ? undefined
-      : only.type === "boolean"
-        ? [
-            { label: "Yes", answer: true },
-            { label: "No", answer: false },
-          ]
-        : (only.type === "string" || only.type === "multiselect") && only.options
-          ? only.options.map((option) => ({
-              label: option.label ?? String(option.value),
-              answer: only.type === "multiselect" ? [String(option.value)] : String(option.value),
-            }))
-          : undefined
-  if (only && choices?.length) {
+  const single = fields.length === 1 ? only : undefined
+  const buttons: unknown[] = []
+  if (single?.type === "boolean") {
+    buttons.push(
+      { type: "button", text: { type: "plain_text", text: "Yes" }, action_id: "form_pick_yes", value: JSON.stringify({ ...JSON.parse(value), answer: true }) },
+      { type: "button", text: { type: "plain_text", text: "No" }, action_id: "form_pick_no", value: JSON.stringify({ ...JSON.parse(value), answer: false }) },
+    )
+  } else if (single?.type === "string" && single.options?.length) {
+    single.options.slice(0, 23).forEach((option, index) =>
+      buttons.push({
+        type: "button",
+        text: { type: "plain_text", text: short(option.label, 75) },
+        action_id: `form_pick_${index}`,
+        value: JSON.stringify({ ...JSON.parse(value), index }),
+      }),
+    )
+  } else if (single?.type === "multiselect") {
+    const options = single.options.slice(0, 100).map((option, index) => ({
+      text: { type: "plain_text", text: short(option.label, 75) },
+      value: String(index),
+    }))
     blocks.push({
       type: "actions",
-      elements: choices.slice(0, 25).map((choice, index) => ({
-        type: "button",
-        text: { type: "plain_text", text: short(choice.label, 70) },
-        action_id: `form_${index}`,
-        value: JSON.stringify({ sessionID: form.sessionID, formID: form.id, key: only.key, answer: choice.answer }),
-      })),
+      block_id: "form_choices",
+      elements: [
+        options.length <= 10
+          ? { type: "checkboxes", action_id: "form_choices", options }
+          : { type: "multi_static_select", action_id: "form_choices", options, placeholder: { type: "plain_text", text: "Pick" } },
+      ],
+    })
+    buttons.push({ type: "button", text: { type: "plain_text", text: "Submit" }, style: "primary", action_id: "form_submit", value })
+  }
+  const choices = buttons.length > 0
+  if (fields.length && (!single || !choices || takesText(single))) {
+    buttons.push({
+      type: "button",
+      text: { type: "plain_text", text: choices ? "Write my own…" : "Answer…" },
+      action_id: "form_open",
+      value,
     })
   }
-  const textField = fields.find((field) => field.type === "string")
-  if (textField) {
-    threads.setPendingForm(thread, { sessionID: form.sessionID, formID: form.id, key: textField.key })
-    blocks.push({ type: "context", elements: [{ type: "mrkdwn", text: "Or reply in this thread to answer." }] })
-  } else if (!choices?.length) {
-    blocks.push({ type: "context", elements: [{ type: "mrkdwn", text: "Answer this one in the OpenCode app." }] })
-  }
-  yield* post(thread, form.title, blocks)
+  if (buttons.length) blocks.push({ type: "actions", elements: buttons })
+  blocks.push(skipNote)
+  const ts = yield* post(thread, form.title, blocks).pipe(Effect.orElseSucceed(() => undefined))
+  return { ts, text }
 })
 
-const answerForm = Effect.fn("answerForm")(function* (args: ButtonArgs) {
+// The question as OpenCode has it now, if it's still open.
+const openForm = Effect.fn("openForm")(function* (sessionID: string, formID: string) {
   const opencode = yield* OpenCodeApi
-  const { sessionID, formID, key, answer } = JSON.parse(args.action.value ?? "{}")
-  yield* opencode.session.form.reply({ sessionID, formID: Form.ID.make(formID), answer: { [key]: answer } }).pipe(
-    Effect.andThen(respond(args, { replace_original: true, text: `Answered: *${escape(args.action.text.text)}*` })),
-    Effect.catch((error) => respond(args, { replace_original: false, text: `:warning: Couldn't answer: ${describe(error)}` })),
+  const forms = yield* opencode.session.form.list({ sessionID: Session.ID.make(sessionID) })
+  return forms.find((form) => form.id === formID)
+})
+
+const replyForm = Effect.fn("replyForm")(function* (args: ButtonArgs, form: Form, answer: Record<string, unknown>) {
+  const opencode = yield* OpenCodeApi
+  yield* opencode.session.form
+    .reply({ sessionID: form.sessionID, formID: form.id, answer: answer as never })
+    .pipe(Effect.catch((error) => respond(args, { replace_original: false, text: `:warning: Couldn't answer: ${describe(error)}` })))
+})
+
+const notOpen = (args: ButtonArgs) =>
+  respond(args, { replace_original: false, response_type: "ephemeral", text: "That question isn't open any more." })
+
+// A button for one of the options, or Yes/No.
+const pickForm = Effect.fn("pickForm")(function* (args: ButtonArgs) {
+  const { sessionID, formID, index, answer } = JSON.parse(args.action.value ?? "{}")
+  const form = yield* openForm(sessionID, formID)
+  const field = form && visible(form)[0]
+  if (!form || !field) return yield* notOpen(args)
+  const value = answer ?? optionsOf(field)[index]?.value
+  if (value === undefined) return yield* notOpen(args)
+  yield* replyForm(args, form, { [field.key]: value })
+})
+
+// Submit under a question's checkboxes.
+const submitChoices = Effect.fn("submitChoices")(function* (args: ButtonArgs) {
+  const { sessionID, formID } = JSON.parse(args.action.value ?? "{}")
+  const form = yield* openForm(sessionID, formID)
+  const field = form && visible(form)[0]
+  if (!form || !field) return yield* notOpen(args)
+  const state = (args.body as { state?: { values?: Record<string, Record<string, { selected_options?: { value: string }[] }>> } }).state
+  const picked = state?.values?.form_choices?.form_choices?.selected_options ?? []
+  if (!picked.length) {
+    return yield* respond(args, { replace_original: false, response_type: "ephemeral", text: "Pick at least one, or use *Write my own…*." })
+  }
+  yield* replyForm(args, form, { [field.key]: picked.map((option) => optionsOf(field)[Number(option.value)]?.value).filter(Boolean) })
+})
+
+// "Write my own…" or "Answer…": a Slack form with every field of the question.
+// Fields with options also take your own answer, which wins if you write one.
+const openAnswerForm = Effect.fn("openAnswerForm")(function* (args: ButtonArgs) {
+  const { sessionID, formID } = JSON.parse(args.action.value ?? "{}")
+  const form = yield* openForm(sessionID, formID)
+  if (!form) return yield* notOpen(args)
+  const blocks: unknown[] = []
+  for (const [index, field] of visible(form).entries()) {
+    const label = short(field.title ?? field.key, 150)
+    const hint = field.description ? { hint: { type: "plain_text", text: short(field.description, 2000) } } : {}
+    const options = optionsOf(field)
+      .slice(0, 100)
+      .map((option, i) => ({ text: { type: "plain_text", text: short(option.label, 75) }, value: String(i) }))
+    const input = (element: unknown, suffix = "", text = label) => ({
+      type: "input",
+      block_id: `f${index}${suffix}`,
+      optional: true,
+      label: { type: "plain_text", text },
+      element: { action_id: "value", ...(element as object) },
+      ...(suffix ? {} : hint),
+    })
+    if (field.type === "boolean") {
+      blocks.push(input({ type: "radio_buttons", options: [{ text: { type: "plain_text", text: "Yes" }, value: "true" }, { text: { type: "plain_text", text: "No" }, value: "false" }] }))
+    } else if (field.type === "number" || field.type === "integer") {
+      blocks.push(input({ type: "number_input", is_decimal_allowed: field.type === "number" }))
+    } else if (field.type === "multiselect") {
+      if (options.length) blocks.push(input(options.length <= 10 ? { type: "checkboxes", options } : { type: "multi_static_select", options }))
+    } else if (field.type === "string" && options.length) {
+      blocks.push(input({ type: "radio_buttons", options: options.slice(0, 10) }))
+    }
+    if (takesText(field)) {
+      const own = options.length ? "Or write your own" : label
+      blocks.push(input({ type: "plain_text_input", multiline: true }, options.length ? "_own" : "", own))
+    }
+  }
+  yield* call((client) =>
+    client.views.open({
+      trigger_id: args.body.trigger_id,
+      view: {
+        type: "modal",
+        callback_id: "form_answer",
+        private_metadata: formValue(form),
+        title: { type: "plain_text", text: "Answer" },
+        submit: { type: "plain_text", text: "Send" },
+        close: { type: "plain_text", text: "Cancel" },
+        blocks: blocks as never,
+      },
+    }),
   )
 })
 
+type ViewValue = {
+  value?: string | null
+  selected_option?: { value: string } | null
+  selected_options?: { value: string }[]
+}
+
+// Reads the Slack form back into OpenCode's answer. Returns errors by block
+// for required fields left empty.
+const readAnswerForm = (form: Form, values: Record<string, Record<string, ViewValue>>) => {
+  const answer: Record<string, unknown> = {}
+  const errors: Record<string, string> = {}
+  for (const [index, field] of visible(form).entries()) {
+    const main = values[`f${index}`]?.value
+    const own = (values[`f${index}_own`]?.value?.value ?? (optionsOf(field).length ? undefined : main?.value))?.trim()
+    const options = optionsOf(field)
+    let value: unknown
+    if (field.type === "boolean") value = main?.selected_option ? main.selected_option.value === "true" : undefined
+    else if (field.type === "number" || field.type === "integer") value = main?.value ? Number(main.value) : undefined
+    else if (field.type === "multiselect") {
+      const picked = (main?.selected_options ?? []).map((option) => options[Number(option.value)]?.value).filter(Boolean)
+      value = own ? [...picked, own] : picked.length ? picked : undefined
+    } else if (field.type === "string") value = own || (main?.selected_option ? options[Number(main.selected_option.value)]?.value : undefined)
+    if (value === undefined) {
+      if (field.required) errors[optionsOf(field).length && takesText(field) && field.type === "string" ? `f${index}_own` : `f${index}`] = "Needs an answer."
+      continue
+    }
+    answer[field.key] = value
+  }
+  return { answer, errors }
+}
+
+// ---------- Existing sessions ----------
 // ---------- Existing sessions ----------
 
 function home(path: string) {
@@ -623,15 +867,9 @@ const onMessage = Effect.fn("onMessage")(function* (channel: string, text: strin
     }
   }
 
-  if (existing?.pendingForm) {
-    const form = existing.pendingForm
-    threads.setPendingForm(existing, undefined)
-    return yield* opencode.session.form.reply({
-      sessionID: form.sessionID,
-      formID: Form.ID.make(form.formID),
-      answer: { [form.key]: text },
-    })
-  }
+  // The agent can't read a message while it's waiting on you, so skip what
+  // it's waiting on first.
+  if (existing) yield* skipWaiting(existing)
 
   const thread = existing ?? (yield* startSession(channel, threadTs))
   yield* send(thread, text)
@@ -697,6 +935,15 @@ const syncQuiet = Effect.gen(function* () {
       .pipe(Effect.orElseSucceed(() => undefined))
     const user = latest?.data[0]
     if (user?.type === "user") threads.setQuiet(thread, user.metadata?.source !== "slack")
+    // Questions and permissions settled while the bot was down.
+    for (const item of thread.waiting ?? []) {
+      const sessionID = Session.ID.make(item.sessionID)
+      const open =
+        item.kind === "form"
+          ? yield* opencode.session.form.list({ sessionID }).pipe(Effect.map((forms) => forms.some((form) => form.id === item.id)), Effect.orElseSucceed(() => false))
+          : yield* opencode.permission.list({ sessionID }).pipe(Effect.map((list) => list.some((request) => request.id === item.id)), Effect.orElseSucceed(() => false))
+      if (!open) yield* settled(thread, item.id, "_No longer open._")
+    }
   }
 })
 
@@ -719,9 +966,45 @@ const main = Effect.gen(function* () {
     if (allowed(args.body.user.id)) await handler("Permission reply", answerPermission)(args)
   })
 
-  app.action<BlockAction<ButtonAction>>(/^form_/, async (args) => {
+  app.action<BlockAction<ButtonAction>>(/^form_pick_/, async (args) => {
     await args.ack()
-    if (allowed(args.body.user.id)) await handler("Form reply", answerForm)(args)
+    if (allowed(args.body.user.id)) await handler("Form reply", pickForm)(args)
+  })
+
+  app.action<BlockAction<ButtonAction>>("form_submit", async (args) => {
+    await args.ack()
+    if (allowed(args.body.user.id)) await handler("Form reply", submitChoices)(args)
+  })
+
+  app.action<BlockAction<ButtonAction>>("form_open", async (args) => {
+    await args.ack()
+    if (allowed(args.body.user.id)) await handler("Form", openAnswerForm)(args)
+  })
+
+  // Ticking a checkbox only changes the message's state until Submit.
+  app.action("form_choices", async ({ ack }) => {
+    await ack()
+  })
+
+  app.view("form_answer", async ({ ack, body, view }) => {
+    if (!allowed(body.user.id)) return ack()
+    const { sessionID, formID } = JSON.parse(view.private_metadata || "{}")
+    await handler("Form answer", () =>
+      Effect.gen(function* () {
+        const form = yield* openForm(sessionID, formID)
+        if (!form) {
+          return yield* Effect.promise(() =>
+            ack({ response_action: "errors", errors: { [view.blocks[0]?.block_id ?? "f0"]: "That question isn't open any more." } }),
+          )
+        }
+        const { answer, errors } = readAnswerForm(form, view.state.values as never)
+        if (Object.keys(errors).length) return yield* Effect.promise(() => ack({ response_action: "errors", errors }))
+        yield* Effect.promise(() => ack())
+        yield* opencode.session.form
+          .reply({ sessionID: form.sessionID, formID: form.id, answer: answer as never })
+          .pipe(Effect.catch((error) => Effect.logWarning("Couldn't answer the question", error)))
+      }).pipe(Effect.onError(() => Effect.promise(() => ack()).pipe(Effect.ignore))),
+    )()
   })
 
   app.action<BlockAction<ButtonAction>>("attach", async (args) => {

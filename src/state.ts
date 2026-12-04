@@ -3,13 +3,16 @@ import { existsSync } from "node:fs"
 import { readFile, rename, writeFile } from "node:fs/promises"
 import { fileURLToPath } from "node:url"
 
-export type PendingForm = { sessionID: string; formID: string; key: string }
+// A question (form) or permission request the agent is waiting on, and the
+// Slack message that shows it, if it was posted. `text` is that message's
+// text, so its buttons can be taken off once it's settled.
+export type Waiting = { kind: "form" | "permission"; sessionID: string; id: string; ts?: string; text?: string }
 
 export type Thread = {
   sessionID: string
   channel: string
   thread: string
-  pendingForm?: PendingForm
+  waiting?: Waiting[]
   // The "Working…" message currently shown in the thread, if any, or
   // "status" while Slack's own agent status is set.
   working?: string
@@ -72,9 +75,19 @@ export class State {
     this.sessions.set(sessionID, thread)
   }
 
-  setPendingForm(thread: Thread, form: PendingForm | undefined) {
-    thread.pendingForm = form
+  addWaiting(thread: Thread, waiting: Waiting) {
+    thread.waiting = [...(thread.waiting ?? []).filter((item) => item.id !== waiting.id), waiting]
     this.save()
+  }
+
+  // Returns what was removed, so only one caller settles its message.
+  removeWaiting(thread: Thread, id: string) {
+    const found = thread.waiting?.find((item) => item.id === id)
+    if (!found) return undefined
+    thread.waiting = thread.waiting!.filter((item) => item.id !== id)
+    if (!thread.waiting.length) delete thread.waiting
+    this.save()
+    return found
   }
 
   setQuiet(thread: Thread, quiet: boolean) {

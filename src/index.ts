@@ -353,6 +353,8 @@ function pickerBlocks(sessions: ReadonlyArray<{ id: string; title?: string }>) {
   }))
 }
 
+const heading = (text: string) => ({ type: "section", text: { type: "mrkdwn", text: `*${text}*` } })
+
 const findSessions = (search?: string) =>
   Effect.gen(function* () {
     const opencode = yield* OpenCodeApi
@@ -585,7 +587,7 @@ const submitNewForm = Effect.fn("submitNewForm")(function* (view: ViewOutput) {
 
 // ---------- Incoming DMs and commands ----------
 
-const help = (commands: boolean) =>
+const help = (commands: boolean, agent = commands) =>
   [
     "*OpenCode*",
     "• Send a message here to start a new session with your most recent model.",
@@ -596,7 +598,7 @@ const help = (commands: boolean) =>
           "• `/opencode running` lists sessions that are working right now.",
         ]
       : ["• Send `sessions` (or `sessions <search>`) to pick an existing one, or send its ID (`ses_…`)."]),
-    "• Each session gets one thread. Reply in it to keep going. *Refresh* checks for a newer answer, and *Interrupt* stops a run.",
+    `• Each session gets one thread. Reply in it to keep going. *Refresh* checks for a newer answer, and ${agent ? "the stop button on the working status" : "*Interrupt*"} stops a run.`,
     "• If you carry on in the OpenCode app, the thread goes quiet until you reply in it again.",
     `• New sessions start in \`${home(config.directory)}\`.`,
   ].join("\n")
@@ -656,12 +658,12 @@ const onCommand = Effect.fn("onCommand")(function* (args: CommandArgs) {
       }
       const sessions = yield* findSessions(arg || undefined)
       if (!sessions.length) return yield* say(arg ? `No sessions match "${escape(arg)}".` : "No sessions yet.")
-      return yield* say("Recent OpenCode sessions", pickerBlocks(sessions))
+      return yield* say("Recent OpenCode sessions", [heading("Recent OpenCode sessions"), ...pickerBlocks(sessions)])
     }
     case "running": {
       const sessions = yield* runningSessions
       if (!sessions.length) return yield* say("Nothing is running right now.")
-      return yield* say("Running OpenCode sessions", pickerBlocks(sessions))
+      return yield* say("Running OpenCode sessions", [heading("Running OpenCode sessions"), ...pickerBlocks(sessions)])
     }
     default:
       return yield* say(`I don't know \`${escape(name)}\`.\n\n${help(true)}`)

@@ -18,12 +18,25 @@
     "bot_user": {
       "display_name": "opencode",
       "always_online": false
-    }
+    },
+    "agent_view": {
+      "agent_description": "Remote control for the OpenCode coding agent running on your own machine."
+    },
+    "slash_commands": [
+      {
+        "command": "/opencode",
+        "description": "Control OpenCode: list sessions, show the latest answer, or stop a run.",
+        "usage_hint": "sessions [search] | help",
+        "should_escape": false
+      }
+    ]
   },
   "oauth_config": {
     "scopes": {
       "bot": [
+        "assistant:write",
         "chat:write",
+        "commands",
         "im:history"
       ]
     }
@@ -31,6 +44,7 @@
   "settings": {
     "event_subscriptions": {
       "bot_events": [
+        "agent_session_stopped",
         "message.im"
       ]
     },

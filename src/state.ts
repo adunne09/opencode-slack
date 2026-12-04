@@ -10,7 +10,8 @@ export type Thread = {
   channel: string
   thread: string
   pendingForm?: PendingForm
-  // The "Working…" message currently shown in the thread, if any.
+  // The "Working…" message currently shown in the thread, if any, or
+  // "status" while Slack's own agent status is set.
   working?: string
   // Your latest message in the session came from another client, so the
   // thread is left alone until you reply in Slack again.
@@ -18,6 +19,10 @@ export type Thread = {
   // You sent `last` while the agent was working, so the answer to that run is
   // posted even though the thread is quiet.
   followUp?: boolean
+  // The bot's latest answer in the thread, the only message with a Refresh
+  // button, and the OpenCode message it showed.
+  refresh?: string
+  shown?: string
 }
 
 // Maps Slack DM threads to OpenCode sessions, one thread per session, and saves
@@ -81,6 +86,12 @@ export class State {
   setFollowUp(thread: Thread, followUp: boolean) {
     if (Boolean(thread.followUp) === followUp) return
     thread.followUp = followUp || undefined
+    this.save()
+  }
+
+  setShown(thread: Thread, refresh: string | undefined, shown: string | undefined) {
+    thread.refresh = refresh
+    if (shown) thread.shown = shown
     this.save()
   }
 
